@@ -2101,6 +2101,7 @@ def _run_require_probe(probe: Path) -> tuple[str, int]:
             errors="replace",
             env=env,
             timeout=_PROBE_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
         return (proc.stdout or "") + (proc.stderr or ""), proc.returncode
     except subprocess.TimeoutExpired as exc:

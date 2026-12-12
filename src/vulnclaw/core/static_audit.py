@@ -297,14 +297,28 @@ def _git_failure_snapshot(since: int) -> List[Dict[str, Any]]:
         return []
 
 def _git_run(repo_path: str, *args: str) -> Optional[str]:
-    try:
-        p = subprocess.run(["git"] + list(args), cwd=repo_path, capture_output=True,
-                           text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise GitCommandError(
-            "git " + " ".join(args) + " 执行异常: " + str(exc),
-            cmd=["git"] + list(args), returncode=None, stderr=str(exc),
-            repo_path=repo_path) from exc
+    p = None
+    # 2026-12-08（Round129）：Python 3.14 Windows 间歇性进程内 Popen 噪声
+    # （WinError 6/50，Round91 已在 scan guard 定案过）——短退避重试三次，
+    # 仍失败才抛 GitCommandError，防审计守卫被环境噪声误伤。
+    for _attempt in range(3):
+        try:
+            p = subprocess.run(["git"] + list(args), cwd=repo_path, capture_output=True,
+                               text=True, timeout=20)
+            break
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (6, 50) and _attempt < 2:
+                time.sleep(0.2 * (_attempt + 1))
+                continue
+            raise GitCommandError(
+                "git " + " ".join(args) + " 执行异常: " + str(exc),
+                cmd=["git"] + list(args), returncode=None, stderr=str(exc),
+                repo_path=repo_path) from exc
+        except subprocess.SubprocessError as exc:
+            raise GitCommandError(
+                "git " + " ".join(args) + " 执行异常: " + str(exc),
+                cmd=["git"] + list(args), returncode=None, stderr=str(exc),
+                repo_path=repo_path) from exc
     if p.returncode != 0:
         _exc = GitCommandError(
             "git " + " ".join(args) + " 失败（rc=" + str(p.returncode) + "）: "

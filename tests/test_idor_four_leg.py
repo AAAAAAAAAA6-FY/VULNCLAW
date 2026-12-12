@@ -570,6 +570,7 @@ def _load_mutant_module(mutated_source: str, tmpdir: str):
         [sys.executable, runner, path],
         capture_output=True, timeout=120,
         env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"),
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     stdout = (proc.stdout or b"").decode("utf-8", "replace")
     stderr = (proc.stderr or b"").decode("utf-8", "replace")

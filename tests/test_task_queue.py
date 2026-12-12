@@ -44,6 +44,7 @@ def cli(*argv: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
         text=True,
         errors="replace",
         timeout=timeout,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
 
 
@@ -152,6 +153,7 @@ def test_claim_mutex_two_workers_only_one_claims(tmp_path):
         [sys.executable, str(SCRIPT), "worker", "--queue", str(q), "--runner-cmd", template],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     deadline = time.time() + 20
     while time.time() < deadline:

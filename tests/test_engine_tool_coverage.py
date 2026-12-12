@@ -21,6 +21,7 @@ def _run(tmp_out, tmp_json):
     return subprocess.run(
         [PY, '-X', 'utf8', 'scripts/engine_tool_coverage.py',
          '--out', str(tmp_out), '--json-out', str(tmp_json)],
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', errors='replace')
 
 

@@ -34,6 +34,29 @@ except ImportError:
     logger.warning("⚠️ Playwright 未安装，浏览器代理不可用。请运行: pip install playwright && playwright install chromium")
 
 
+
+
+def _fix_playwright_browsers_path() -> None:
+    """Playwright 浏览器路径自愈（T15 容错，绝不 raise）。
+
+    2026-12-08：bootstrap/scan_main 把 HOME/USERPROFILE 钉到 _runtime_cache/tools
+    （工具垃圾隔离），Playwright 按 HOME 解析默认浏览器目录
+    `%USERPROFILE%/AppData/Local/ms-playwright` → 找到空目录 →
+    "Executable doesn't exist" → 被动爬虫整段失效（all.log 自 11-29 起 87 次告警）。
+    真实浏览器装在真实 %LOCALAPPDATA%/ms-playwright（chromium-1243 等）。
+    修法：若真实安装存在则钉 PLAYWRIGHT_BROWSERS_PATH 指过去；
+    已被外部显式设置时绝不覆盖。
+    """
+    try:
+        if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+            return
+        _real = os.path.join(os.environ.get("LOCALAPPDATA", ""), "ms-playwright")
+        if os.path.isdir(_real) and any(
+            n.startswith("chromium") for n in os.listdir(_real)
+        ):
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = _real
+    except Exception:  # noqa: BLE001 - 自愈失败保持原样，绝不影响主流程
+        pass
 def _get_default_proxy() -> str:
     return settings.proxy or ""
 
@@ -62,6 +85,7 @@ def _get_profile_dir(profile_name: str = "chrome_profile_a") -> str:
 
 class BrowserAIAgent:
     def __init__(self, headless: bool = None, proxy: str = None):
+        _fix_playwright_browsers_path()
         self.headless = headless if headless is not None else settings.browser_headless
         self.proxy = proxy or _get_default_proxy()
         self.user_data_dir_a = _get_profile_dir("chrome_profile_a")

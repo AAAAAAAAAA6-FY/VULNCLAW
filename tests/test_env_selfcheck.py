@@ -684,6 +684,7 @@ def test_safe_profile_disables_request_footprint_lanes():
         [sys.executable, "-c", script],
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
         env=env,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     line = next((x for x in proc.stdout.splitlines() if x.startswith("@@")), None)
     assert line, (

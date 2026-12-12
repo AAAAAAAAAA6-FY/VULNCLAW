@@ -57,6 +57,7 @@ def test_pristine_process_wires_new_capabilities():
     proc = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True, cwd=str(_REPO), env=env, timeout=180,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
     stderr = (proc.stderr or b"").decode("utf-8", errors="replace")

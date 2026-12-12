@@ -72,6 +72,7 @@ r"""docs/reports/ 生成物新鲜度守卫（候选缺陷 J，2026-10-09）。
 「生成物已过期」与「生成器本身不稳定，不该进 A 类」—— 让失败信息直接给出结论。
 """
 from __future__ import annotations
+import re
 
 import pathlib
 import subprocess
@@ -251,6 +252,39 @@ _HANDWRITTEN = frozenset({
     # 归 A 类会跨机恒红；归 B 类要求 git rm --cached，但该文件已 tracked 且本轮不改索引。
     # 按 C 类既有先例登记：不参与逐行比对，头部「脚本生成」标注保留作为来源说明。
     "AGENT_FUNNEL.md",
+    # 2026-12-07 补登记：31 份 11-12 月采纳/评估/扫描归档（一次性评估产物或带生成时间戳，
+    # 均无单命令字节再生命令；与 AGENT_FUNNEL/HOLDOUT_EVAL 同口径归 C 类）。
+    "ADOPTION_INV_ENGINES.md",
+    "ADOPTION_INV_INFRA.md",
+    "ADOPTION_INV_KNOWLEDGE.md",
+    "ADOPTION_WIRING_DESER.md",
+    "ADOPTION_WIRING_LIBS.md",
+    "ASTRA_DASHBOARD.html",
+    "CORPUS_VULHUB_DEPTH.md",
+    "DATA_SOURCES_ADOPTION.md",
+    "ENGINE_APPLICABILITY.md",
+    "ENGINE_DETECTION_BASELINE.md",
+    "ENGINE_TOOL_COVERAGE.md",
+    "OFFICIAL_TEMPLATES_ADOPTION.md",
+    "PRO_CONTRACT_SCHEMATHESIS.md",
+    "PRO_IAC_CROSSCHECK.md",
+    "SECLISTS_ADOPTION.md",
+    "THREE_ARM_EVAL.md",
+    "THREE_ARM_STATS.md",
+    "TOOL_VERSION_BATCH_20261125.md",
+    "api_endpoints_studio.arc.io.json",
+    "api_endpoints_studio.arc.io.md",
+    "capability_audit.json",
+    "capability_audit.md",
+    "idor_matrix_studio.arc.io.json",
+    "idor_matrix_studio.arc.io.md",
+    "scanner_capability_map.html",
+    "scanner_capability_map.png",
+    "scanner_capability_map_v3.png",
+    "slither_arc_escrow_20261206.md",
+    "slither_arc_escrow_refund_20261206.md",
+    "slither_arc_prediction_markets_20261206.md",
+    "studio_round2_verdict_20261206.md",
 })
 # ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
 #   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。
@@ -268,7 +302,9 @@ def _tracked_reports() -> list:
     """`git ls-files docs/reports/` —— 已入库的那一份才是"对外声明"。"""
     out = subprocess.run(
         ["git", "ls-files", "docs/reports/"],
-        cwd=str(_ROOT), capture_output=True, text=True, encoding="utf-8",
+        # stdin=DEVNULL：pytest capture 下 std 句柄可能失效（WinError 6）
+        cwd=str(_ROOT), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, encoding="utf-8",
     )
     assert out.returncode == 0, f"git ls-files 失败：{out.stderr[-300:]}"
     return sorted(
@@ -306,7 +342,11 @@ def _first_diff(want: str, got: str, limit: int = 6) -> str:
 #: call 68.5s / wall 71.9s，产物失配时还会再枚举一遍 ⇒ 最坏 ≈137s。
 #: 所以这一层按**单个**生成器定预算（46s × 2.6 ≈ 120s），整条用例的总预算由
 #: pyproject 的全局 `timeout = 180` 兜（137 < 180，不误伤）。
-_GENERATOR_TIMEOUT = 120.0
+# 2026-12-07：120→300。本机（慢盘+杀软实时扫描）实测 FIXTURE_HEALTH ~90s，余量仅 25%；
+# 一旦被负载推过线，TimeoutExpired 杀掉子进程后，其孙进程继承的 stdout 管道无人关，
+# communicate 的读线程永不 EOF → join 挂死（Python 3.14 线程 join 无法强制中断）。
+# 提余量 + 下方树杀双保险。
+_GENERATOR_TIMEOUT = 300.0
 
 
 # 子进程 bootstrap：在**独立解释器**里驱动生成器。
@@ -356,22 +396,56 @@ def _run_generator(spec: dict, dst: pathlib.Path, timeout: float | None = None) 
         sys.executable, "-X", "utf8", "-c", _BOOTSTRAP,
         str(_ROOT), spec["module"], spec["out_global"] or "", str(dst),
     ] + [str(a).replace("{tmp}", str(dst)) for a in spec["argv"]]
-    try:
-        proc = subprocess.run(
-            cmd, cwd=str(_ROOT), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=limit,
-        )
-    except subprocess.TimeoutExpired:
+    # stdout/stderr 走临时文件而非 PIPE：孙进程继承管道时 PIPE 读线程永不 EOF，
+    # communicate 的 join 连 TimeoutExpired 都抛不出（Python 3.14 实测挂死）；
+    # 文件句柄无读线程，wait(timeout) 必然准时返回。
+    _sof = dst.parent / (dst.name + ".out.tmp")
+    _sef = dst.parent / (dst.name + ".err.tmp")
+    with _sof.open("w", encoding="utf-8") as _fo, _sef.open("w", encoding="utf-8") as _fe:
+        # stdin=DEVNULL 已治 WinError 6 根因（pytest capture 下 GetStdHandle 返回失效句柄，
+        # Popen 句柄继承时 DuplicateHandle 炸；2026-12-08 test_core_imports 同病同治实锤）。
+        # 退避重试保留兜底：万一仍有 OSError(6/50) 就退避后用新文件句柄重试。
+        proc = None
+        for _attempt in range(3):
+            try:
+                proc = subprocess.Popen(
+                    cmd, cwd=str(_ROOT), stdout=_fo, stderr=_fe,
+                    stdin=subprocess.DEVNULL,  # 绕开 pytest capture 下失效的 std 句柄（WinError 6 根因）
+                    text=True, encoding="utf-8", errors="replace",
+                )
+                break
+            except OSError as _e:
+                if getattr(_e, "winerror", None) not in (6, 50) or _attempt == 2:
+                    raise
+                import time as _time
+                _time.sleep(0.2 * (_attempt + 1))
+        _timed_out = False
+        try:
+            proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            _timed_out = True
+            if sys.platform == "win32":
+                # 树杀：孙进程也一并结束，不留孤儿写句柄
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               stdin=subprocess.DEVNULL, capture_output=True)
+            else:
+                proc.kill()
+            proc.wait(timeout=15)
+    _so = _sof.read_text(encoding="utf-8", errors="replace") if _sof.exists() else ""
+    _se = _sef.read_text(encoding="utf-8", errors="replace") if _sef.exists() else ""
+    for _f in (_sof, _sef):
+        _f.unlink(missing_ok=True)
+    if _timed_out:
         pytest.fail(
-            f"{spec['module']}.main() 超过 {limit}s 仍未结束 ⇒ 生成器阻塞。"
+            f"{spec['module']}.main() 超过 {limit}s 仍未结束 ⇒ 生成器阻塞（进程树已杀）。"
             f"（隔离成子进程前，这里会把整个 pytest 会话挂死，2026-11-03 事故）"
             f"先单独跑 `python scripts/{spec['module']}.py` 定位它卡在哪。"
         )
     if proc.returncode != 0:
         pytest.fail(
             f"{spec['module']}.main() 以退出码 {proc.returncode} 结束：\n"
-            f"--- stderr（末 2000 字）---\n{proc.stderr[-2000:]}\n"
-            f"--- stdout（末 2000 字）---\n{proc.stdout[-2000:]}"
+            f"--- stderr（末 2000 字）---\n{_se[-2000:]}\n"
+            f"--- stdout（末 2000 字）---\n{_so[-2000:]}"
         )
 
     assert dst.exists(), (
@@ -440,6 +514,9 @@ class TestClassificationIsComplete:
 class TestReproducibleReportsAreFresh:
     """② 载重断言：真跑生成器 → 与入库文件逐行比对（文本级，理由见模块 docstring）。"""
 
+    # 8 生成器串行 ~143s + FIXTURE_HEALTH 失配重跑 ~95s ⇒ 超 pyproject 全局 180s，
+    # pytest-timeout thread 方法到点杀主线程（栈停在任意等待点，2026-12-07 卡死事故真因）。单测级放宽。
+    @pytest.mark.timeout(560)
     def test_reproducible_reports_match_their_generator(self):
         _TMP.mkdir(parents=True, exist_ok=True)
         mismatches = []
@@ -610,7 +687,9 @@ class TestMachineSnapshotsAreNotTracked:
         rel = f"docs/reports/{name}"
         out = subprocess.run(
             ["git", "check-ignore", "-v", rel],
-            cwd=str(_ROOT), capture_output=True, text=True, encoding="utf-8",
+            # stdin=DEVNULL：同 WinError 6 根因（pytest capture 下 std 句柄失效）
+            cwd=str(_ROOT), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8",
         )
         assert out.returncode == 0, (
             f"{name} 没有被 .gitignore 覆盖 ⇒ 「已移出跟踪」只做了一半："
@@ -644,3 +723,61 @@ class TestMachineSnapshotReasonsAreDocumented:
         assert "实测" in reason, (
             f"{name} 的理由里应当有**实测证据**（否则就是断言，不是论据）"
         )
+
+
+class TestReportOutputPurityAndAtomicity:
+    """Round116：报告产物双守卫（Round115 乱码回归 + 2026-12-08 原子写收口）。
+
+    背景 A：Round113 补丁曾引入「前端组件漛洞」乱码错字并流入正式报告 JSON 9 处。
+    数据侧的兼容区字符（靶机返回的怪字符）是合法透传，不属于缺陷；缺陷是**源码
+    字面量**里的乱码。守卫用 tokenize 只扫 src 源码字符串字面量，不碰运行时数据。
+
+    背景 B：atomic_write_text 文档写明裸 open("w") 会留半截文件，下游
+    glob+mtime 取最新报告会把半截 md/sarif/jsonl 当成完整产物。HTML 已原子写，
+    但 md / sarif / needs_review.jsonl 三处仍是裸写——本次收口并加静态守卫防回退。
+    """
+
+    _EXT_CJK = re.compile("[" + chr(0x2E80) + "-" + chr(0x2FDF) + chr(0xF900) + "-" + chr(0xFAFF) + "]")
+
+    def test_no_extended_cjk_in_source_string_literals(self):
+        """源码字符串字面量不得含 CJK 扩展/兼容区字符（乱码错字类缺陷，tokenize 全扫）。"""
+        import io as _io
+        import os as _os
+        import tokenize as _tokenize
+        src_root = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "src", "vulnclaw")
+        hits = []
+        for _dp, _dn, _fn in _os.walk(src_root):
+            _dn[:] = [d for d in _dn if d != "__pycache__"]
+            for _f in _fn:
+                if not _f.endswith(".py"):
+                    continue
+                _p = _os.path.join(_dp, _f)
+                with open(_p, "rb") as _fh:
+                    _raw = _fh.read()
+                try:
+                    for _tok in _tokenize.tokenize(_io.BytesIO(_raw).readline):
+                        if _tok.type == _tokenize.STRING and self._EXT_CJK.search(_tok.string):
+                            hits.append(f"{_os.path.relpath(_p, src_root)}:{_tok.start[0]}")
+                except Exception:
+                    hits.append(f"{_os.path.relpath(_p, src_root)}:<tokenize-error>")
+        assert not hits, (
+            "源码字面量出现 CJK 扩展/兼容区字符（疑似乱码错字，参考 Round115 漛洞事故）: ", hits[:20]
+        )
+
+    def test_report_md_sarif_jsonl_writes_are_atomic(self):
+        """md / sarif / needs_review.jsonl 三处报告写入必须走 atomic_write_text（防半截文件）。"""
+        import os as _os
+        src_root = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "src", "vulnclaw")
+        rg = open(_os.path.join(src_root, "core", "report_generator.py"), encoding="utf-8").read()
+        sr = open(_os.path.join(src_root, "runners", "scan_runner.py"), encoding="utf-8").read()
+        assert "_awt_md(output_path" in rg, "generate_markdown_report 必须走 atomic_write_text"
+        assert "_awt_sarif(out_path" in rg, "generate_sarif 必须走 atomic_write_text"
+        assert "_awt_jl(_rp_jl" in sr, "needs_review.jsonl 写入必须走 atomic_write_text"
+
+    def test_report_md_write_no_bare_open_regression(self):
+        """负向锚：md/sarif 路径不得重新出现裸 open("w") 写主产物。"""
+        import os as _os
+        src_root = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "src", "vulnclaw")
+        rg = open(_os.path.join(src_root, "core", "report_generator.py"), encoding="utf-8").read()
+        assert 'with open(output_path, "w", encoding="utf-8")' not in rg, "md 主产物不得回退为裸写"
+        assert 'with open(out_path, "w", encoding="utf-8") as f:\n            _json.dump' not in rg, "sarif 主产物不得回退为裸写"

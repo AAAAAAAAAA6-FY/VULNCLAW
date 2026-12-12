@@ -247,7 +247,7 @@ class TestQueueDeterminism:
         async def order_with_seed(seed):
             b = ContextualBandit(influence=2, seed=seed)
             for t in self._tasks():
-                b.record(key_from_task(t), hit=False)   # hits=0,fails>=1 ⇒ 走 Thompson
+                b.record(key_from_task(t, v2=True), hit=False)   # hits=0,fails>=1 ⇒ 走 Thompson
             _, order = await self._drain(b)
             return order
 
@@ -271,7 +271,7 @@ class TestQueueDeterminism:
         def _fresh():
             b = ContextualBandit(influence=2)   # 不传 seed
             for t in self._tasks():
-                b.record(key_from_task(t), hit=False)
+                b.record(key_from_task(t, v2=True), hit=False)
             return b
 
         a, c = _fresh(), _fresh()
@@ -288,7 +288,7 @@ class TestQueueDeterminism:
 
             b = ContextualBandit(influence=2)
             for t in self._tasks():
-                b.record(key_from_task(t), hit=False)
+                b.record(key_from_task(t, v2=True), hit=False)
             q = SmartTaskQueue(max_size=100, bandit=b)
             for t in self._tasks():
                 await q.add_task(dict(t), priority=5)
@@ -310,7 +310,7 @@ class TestQueueDeterminism:
 
             b = ContextualBandit(influence=2)
             for t in self._tasks():
-                b.record(key_from_task(t), hit=False)
+                b.record(key_from_task(t, v2=True), hit=False)
             if extra_fail:
                 b.record(key_from_task(self._tasks()[0]), hit=False)
             q = SmartTaskQueue(max_size=100, bandit=b)

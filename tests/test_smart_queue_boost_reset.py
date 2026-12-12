@@ -24,7 +24,6 @@ from vulnclaw.ai.orchestration.smart_queue import (
     SmartTaskQueue,
 )
 
-logging.disable(logging.INFO)
 
 
 def test_boost_accumulates_and_is_capped():

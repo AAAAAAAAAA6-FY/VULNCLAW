@@ -327,6 +327,11 @@ def test_init_clients_skips_undeclared_provider(monkeypatch):
     import vulnclaw.ai.orchestration.provider_balancer as pb
 
     monkeypatch.setattr(settings, "ai_model_configs", {"zhipu": {"models": "[]"}})
+    # R141: 部署池也自备——本机 .env 换 deepseek 后 settings.ai_models 展开
+    # {deepseek-flash, deepseek-v4-pro}，zhipu 基条目 model=glm-4-flash 不在池内
+    # 被 init_clients 的 deployed-pool 过滤跳过（前提泄漏，不是过滤坏了）。
+    # 与 _canonical_aliases 同理：部署池与运行环境解耦。
+    monkeypatch.setattr(settings, "ai_models", ["glm-4-flash"])
     calls = []
 
     class _F:

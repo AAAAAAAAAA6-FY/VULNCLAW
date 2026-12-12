@@ -746,13 +746,51 @@ class CRLFEngine(BaseEngine):
         5. WAF 检测与绕过
         """
         if isinstance(normal_resp, tuple):
+            _ces_key = None
             _normal_status, _normal_text = normal_resp[0], normal_resp[1]
-            normal_resp[2] if len(normal_resp) > 2 else {}
+            _normal_headers = normal_resp[2] if len(normal_resp) > 2 else {}
         else:
             await normal_resp.text()
 
         compliant = kwargs.get('compliant', False)
         is_static = kwargs.get('is_static', False)
+
+        # 2026-12-12 R12-① 跨任务簇级预算优化（等价预探，非硬跳过）：
+        # check-only 兜底对会把同一 host+param 的多个路径变体逐对派发，而
+        # CRLF 注入是 host 级属性——同一簇内首个变体已确认的命中 payload
+        # 在兄弟路径上几乎必然走同一条代码路径。对后续变体先单发已知命中
+        # payload 做等价预探：
+        #   · 预探复现命中 => 抑制本次 check（外层 R11 报告折叠已收敛同簇，
+        #     此处少发 ~95% 请求，检出零损失）；
+        #   · 预探不复现 => 清除登记（路径语义有差异），走全量 payload 诚实探测。
+        # 铁律：命中时才登记；任何异常路径一律保守清除，绝不因优化层引入误报/漏报。
+        if settings.crlf_equiv_skip:
+            try:
+                from urllib.parse import urlsplit as _us_ces
+                _ces_host = (_us_ces(str(url or '')).netloc or '').lower()
+            except Exception:  # noqa: BLE001
+                _ces_host = ''
+            _ces_key = (_ces_host, str(param or ''))
+            _ces_known = CRLFEngine._EQUIV_KNOWN.get(_ces_key)
+            if _ces_known:
+                try:
+                    from urllib.parse import unquote as _unquote_ces
+                    _sent_payload = _unquote_ces(_ces_known)
+                    attack_url = build_attack_url(url, param, _sent_payload, parsed_query)
+                    resp = await async_get(attack_url, session=session, timeout=settings.timeout)
+                    if isinstance(resp, tuple):
+                        _r_headers = resp[2] if len(resp) > 2 else {}
+                    else:
+                        _r_headers = resp.headers
+                    if self._header_injection_hit(_r_headers, _sent_payload, _normal_headers):
+                        self.log_debug(
+                            f"[R12簇级预探] {url} 与同簇已知命中 payload 等价，抑制本次 check"
+                        )
+                        return None
+                    CRLFEngine._EQUIV_KNOWN.pop(_ces_key, None)
+                except Exception as _ces_exc:  # noqa: BLE001 - 预探异常一律保守放行全量探测
+                    CRLFEngine._EQUIV_KNOWN.pop(_ces_key, None)
+                    self.log_debug(f"[R12簇级预探] 异常放行: {_ces_exc}")
 
         if not await self._is_crlf_target(url, param, session):
             self.log_debug(f"参数 {param} 不像是 CRLF 注入目标，跳过检测")
@@ -803,6 +841,17 @@ class CRLFEngine(BaseEngine):
                 _base_headers = (normal_resp[2] if isinstance(normal_resp, tuple) and len(normal_resp) > 2 else {})
                 header_hit = self._header_injection_hit(headers, _sent_payload, _base_headers)
                 if header_hit:
+                    if settings.crlf_equiv_skip and _ces_key:
+                        try:
+                            if (len(CRLFEngine._EQUIV_KNOWN)
+                                    >= CRLFEngine._EQUIV_KNOWN_MAX):
+                                # FIFO 限幅（dict 保插入序）：挤掉最老登记，
+                                # 只损失优化机会，不影响判定正确性。
+                                _oldest = next(iter(CRLFEngine._EQUIV_KNOWN))
+                                CRLFEngine._EQUIV_KNOWN.pop(_oldest, None)
+                            CRLFEngine._EQUIV_KNOWN[_ces_key] = payload
+                        except Exception:  # noqa: BLE001 - 登记失败只损失优化，不影响判定
+                            pass
                     return self._apply_tool_backing_crlf({
                         'url': url,
                         'parameter': param,
@@ -868,6 +917,11 @@ class CRLFEngine(BaseEngine):
         'x-forwarded-host', 'x-forwarded-scheme', 'x-forwarded-proto',
         'cache-control', 'expires', 'pragma', 'refresh', 'link',
     )
+    # 2026-12-12 R12-① 跨任务簇级已知命中 payload 登记：键 (host, param)、
+    # 值为该簇已确认命中的 payload 原始串。容量上限防长扫膨胀。
+    _EQUIV_KNOWN: Dict[Tuple[str, str], str] = {}
+    _EQUIV_KNOWN_MAX = 1024
+
     _HDR_CRLF_RE = re.compile(r"\r|\n|%0d|%0a", re.IGNORECASE)
     _HDR_STATUSLINE_RE = re.compile(r"HTTP/\d\.\d\s+\d{3}", re.IGNORECASE)
     _HDR_NAMEISH_RE = re.compile(

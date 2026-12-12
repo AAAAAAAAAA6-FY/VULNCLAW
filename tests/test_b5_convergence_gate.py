@@ -393,4 +393,27 @@ async def test_verify_cross_two_valid_denials_not_insufficient(monkeypatch):
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v", "--capture=no"]))
+    sys.exit(pytest.main([__file__, "-v", "--capture=no"]))# -*- coding: utf-8 -*-
+# ---------------------------------------------------------------- redis probe solid proof
+def test_gate_redis_probe_confirmed_not_downgraded():
+    """2026-12-11 e2e redis:// 链路回归：RedisUnauthEngine 的 RESP 探针实锤
+    （PING=+PONG）以 probe_confirmed=True 进门，即使 LLM 未确认
+    （验证路由对 redis:// 靶 HTTP 探测必失败），终稿不得降 Critical 为 Info。"""
+    f = _mk(ai_verdict="待人工复核（引擎证据充分，LLM未确认）",
+            type="redis_unauthorized_access", severity="Critical", probe_confirmed=True,
+            url="redis://127.0.0.1:6379/", parameter="tcp:6379")
+    o = _gate_apply([f])
+    _apply_final_review_gate(o)
+    assert f.get("verdict") != "pending_review", f
+    assert f.get("severity") == "Critical", f
+
+
+def test_redis_engine_finding_carries_probe_confirmed():
+    """引擎契约守卫：RedisUnauthEngine._probe 产出的 finding 必须自带
+    probe_confirmed=True（HARD_PROOF_KEYS 豁免键），防引擎回归后终稿错杀 Critical。"""
+    import inspect
+    from vulnclaw.engines.redis_probe_engine import RedisUnauthEngine
+
+    engine = RedisUnauthEngine()
+    src = inspect.getsource(engine._probe)
+    assert "probe_confirmed" in src, "_probe finding 缺 probe_confirmed 实锤键"

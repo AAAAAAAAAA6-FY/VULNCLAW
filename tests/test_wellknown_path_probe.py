@@ -221,3 +221,59 @@ def test_probe_handles_empty_target_without_io():
     res = asyncio.run(R.probe_wellknown_paths(""))
     assert res["hits"] == 0 and res["paths"] == []
     assert res["reason"]
+
+
+class TestSoft404Collapse:
+    """R137 软 404 折叠守卫：catch-all 200 兜底站（SPA/错误页兜底）不得污染端点池。
+
+    R136 实测事故: 靶对任意路径回同一 200 首页, well-known 333 候选全命中 ->
+    假端点池 337 挤占任务额度, SQLi/XSS/LFI 参数级引擎饿死零执行。
+    """
+
+    @staticmethod
+    def _fake_async_get(responses):
+        async def _get(url, session=None, headers=None, timeout=None, **kw):
+            for prefix, (code, body) in responses.items():
+                if url.startswith(prefix):
+                    return code, body, {}
+            return 404, "not found", {}
+        return _get
+
+    @pytest.mark.asyncio
+    async def test_catchall_same_body_200_collapsed(self, monkeypatch):
+        import vulnclaw.core.utils as U
+        monkeypatch.setattr(U, "async_get",
+                            self._fake_async_get({"http://t": (200, "<html>Home</html>")}))
+        res = await R.probe_wellknown_paths("http://t", deadline_s=20)
+        assert res["candidates"] > 0
+        assert res.get("collapsed", 0) == res["candidates"], "catch-all 200 必须全部折叠"
+        assert res["paths"] == [] and res["hits"] == 0
+
+    @pytest.mark.asyncio
+    async def test_real_distinct_200_kept_not_collapsed(self, monkeypatch):
+        import vulnclaw.core.utils as U
+        real = {
+            "http://t/robots.txt": (200, "User-agent: *"),
+            "http://t/sitemap.xml": (200, "<?xml?><urlset/>"),
+            "http://t/composer.json": (200, "{\"name\":\"x\"}"),
+        }
+        monkeypatch.setattr(U, "async_get", self._fake_async_get(real))
+        res = await R.probe_wellknown_paths("http://t", deadline_s=20)
+        assert res.get("collapsed", 0) == 0, "少数真实 200 不折叠"
+        assert res["hits"] == 3 and len(res["paths"]) == 3
+
+    @pytest.mark.asyncio
+    async def test_auth_statuses_never_collapsed(self, monkeypatch):
+        import vulnclaw.core.utils as U
+        monkeypatch.setattr(U, "async_get",
+                            self._fake_async_get({"http://t": (403, "Forbidden")}))
+        res = await R.probe_wellknown_paths("http://t", deadline_s=20)
+        assert res.get("collapsed", 0) == 0, "401/403 是真实信号绝不折叠"
+        assert res["hits"] == res["candidates"] > 0
+
+    def test_probe_result_keys_unchanged_for_callers(self):
+        import inspect
+        src = inspect.getsource(R.probe_wellknown_paths)
+        assert "result[\"paths\"] = paths" in src
+        assert "result[\"hits\"] = len(paths)" in src
+        assert "_code200_rows" in src, "折叠数据通道必须存在"

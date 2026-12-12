@@ -151,3 +151,56 @@ class TestLLMMergeKeyIncludesType:
         merged = merge_llm_verdict(kept, {}, decided)
         assert len(merged) == 1
         assert merged[0]["type"].lower() == "xss"
+
+class TestPathVariantFold:
+    """R11 (2026-12-12): 同簇路径变体折叠 —— struts2 复扫 47 条 CRLF 洪水实证。"""
+
+    def _crlf(self, path):
+        return _f(url=f"http://127.0.0.1:8081{path}", ftype="CRLF注入-响应拆分(响应拆分-Cookie)",
+                  param="id", method="", severity="Critical", verdict="", confidence="")
+
+    def test_flood_folded_to_one_rep(self):
+        items = [self._crlf(p) for p in ("/session", "/deployment", "/profile", "/Products", "/access", "/admin")]
+        kept, amb = deterministic_dedupe(items)
+        assert len(kept) == 1
+        assert kept[0].get("folded_count") == 6
+        assert len(kept[0].get("variant_paths", [])) == 6
+        assert any(g.get("fold_reason") == "path_variant_cluster" for g in amb)
+
+    def test_small_cluster_not_folded(self):
+        items = [self._crlf(p) for p in ("/a", "/b")]
+        kept, amb = deterministic_dedupe(items)
+        assert len(kept) == 2
+        assert not any(g.get("fold_reason") == "path_variant_cluster" for g in amb)
+
+    def test_verified_representative_wins(self):
+        weak = self._crlf("/a")
+        weak["verified"] = False
+        strong = self._crlf("/b")
+        strong["verified"] = True
+        items = [weak] + [self._crlf(p) for p in ("/c", "/d", "/e", "/g")] + [strong]
+        kept, _ = deterministic_dedupe(items)
+        assert len(kept) == 1
+        assert kept[0].get("url").endswith("/b")
+
+    def test_different_type_not_folded(self):
+        a = self._crlf("/a")
+        b = self._crlf("/b")
+        b["type"] = "SQL注入(报错型)"
+        items = [a, b, self._crlf("/c"), self._crlf("/d"), self._crlf("/e"), self._crlf("/g")]
+        kept, _ = deterministic_dedupe(items)
+        crlf_kept = [k for k in kept if "CRLF" in str(k.get("type"))]
+        assert len(crlf_kept) == 1
+
+    def test_two_params_two_folds(self):
+        items = []
+        for p in ("/a", "/b", "/c", "/d", "/e"):
+            items.append(self._crlf(p))
+        for p in ("/f", "/g", "/h", "/i", "/j"):
+            x = self._crlf(p)
+            x["parameter"] = "name"
+            items.append(x)
+        kept, amb = deterministic_dedupe(items)
+        assert len(kept) == 2
+        folds = [g for g in amb if g.get("fold_reason") == "path_variant_cluster"]
+        assert len(folds) == 2

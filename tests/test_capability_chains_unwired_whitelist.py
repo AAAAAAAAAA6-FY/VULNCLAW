@@ -149,6 +149,7 @@ def _pristine_wiring() -> dict:
     proc = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True, cwd=str(_ROOT), env=env, timeout=180,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
     stderr = (proc.stderr or b"").decode("utf-8", errors="replace")

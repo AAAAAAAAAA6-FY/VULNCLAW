@@ -344,6 +344,7 @@ def _except_types(fn):
                     out.add(t.attr)
                 elif isinstance(t, ast.Tuple):
                     out.update(e.id for e in t.elts if isinstance(e, ast.Name))
+                    out.update(e.attr for e in t.elts if isinstance(e, ast.Attribute))  # except (asyncio.Timeout, asyncio.CancelledError) 元组内 Attribute
             _walk(child)
 
     _walk(fn)

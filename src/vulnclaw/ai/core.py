@@ -408,6 +408,16 @@ def breaker_group_for_model(model_name: str) -> str:
     orchestrator 的入口判定）**无需实例化 LLMClient** 就能查 breaker 状态。
     """
     mn = (model_name or "").lower()
+    # 2026-12-09: provider-prefixed models (buddy:x / trae:x) group by their
+    # declared AI_MODEL_CONFIGS section - same contract as _declared_provider_for;
+    # fixes unresolved:buddy:hy4flash-free grouping seen in live scan today.
+    if ":" in mn:
+        _pfx = mn.split(":", 1)[0]
+        try:
+            if _pfx in (settings.ai_model_configs or {}):
+                return _pfx
+        except Exception:  # noqa: BLE001 - grouping helper, config failure falls through
+            pass
     if "glm" in mn or "zhipu" in mn:
         return "zhipu"
     if "qwen" in mn or "tongyi" in mn:
@@ -761,9 +771,25 @@ class LLMClient:
                 import inspect as _inspect
 
                 _fr = _inspect.currentframe()
-                usage_site = "auto:" + (
-                    _fr.f_back.f_code.co_name if _fr and _fr.f_back else "unknown"
-                )
+                # 2026-12-09: skip asyncio/ orchestration wrapper frames when deriving the site
+                # name. Python 3.12+ implements asyncio.wait_for as an async def, so calls
+                # wrapped in wait_for previously landed on "auto:wait_for" (4 calls /
+                # 11.9K prompt tokens mis-attributed in the round-32 report ledger).
+                _WRAPPER_FRAMES = frozenset((
+                    "wait_for", "ask", "_ask_ai_impl", "ask_model", "run",
+                    "wrapper", "coro", "__await__", "_inner", "callback",
+                ))
+                _cur = _fr.f_back if _fr else None
+                _site_name = "unknown"
+                for _ in range(6):
+                    if _cur is None:
+                        break
+                    _nm = _cur.f_code.co_name
+                    if _nm not in _WRAPPER_FRAMES:
+                        _site_name = _nm
+                        break
+                    _cur = _cur.f_back
+                usage_site = "auto:" + _site_name
             except Exception:  # noqa: BLE001 - Tag failure must not affect the call
                 usage_site = "auto:unknown"
 
@@ -1044,10 +1070,20 @@ class LLMClient:
         # call paid a wasted round trip before the enlarge-retry. Pre-inflate
         # for reasoning models only -- non-reasoning call sites keep their
         # exact historical budget (no cost change for them).
-        if "glm-5.3" in str(model or "").lower():
+        _mn = str(model or "").lower()
+        # R142: deepseek 系（deepseek-flash / deepseek-v4-pro，官方 API 现役两档）同为
+        # 推理模型——思考阶段吞 max_tokens 后 finish=length，旧判定只认 glm-5.3 前缀，
+        # deepseek 每次调用先按原始小预算全价烧一轮思考再 4 倍放大重试（R142 扫描实测
+        # 110 次 ReasoningTruncated 重试）。预放大对推理模型是省一次全价往返，不是加价。
+        # R145: buddy:* 代理模型按后端真模型走——glm-5.3 系在 buddy 池内, 统一按
+        # 推理型预放大（多付 reasoning 预算不炸, 漏配则每次全价烧思考再 4x 重试）。
+        _REASONING_MODEL_MARKS = ("glm-5.3", "deepseek-flash", "deepseek-v4-pro", "deepseek-r", "deepseek-reasoner", "buddy:glm-5.3", "buddy:hy4flash")
+        if any(_k in _mn for _k in _REASONING_MODEL_MARKS):
             # 2026-11-17 live: 2048 was ALSO exhausted (reasoning_tokens=2045,
             # finish=length) -> the floor is 4096. The enlarge-retry below still
             # multiplies x4 on top of that, so a genuinely huge chain still fits.
+            # R142: deepseek-flash 实测 reasoning_tokens 最高 2048 档仍可能顶满，
+            # 4096 地板同样适用。
             max_tokens = max(int(max_tokens or 0), max(4096, self._reasoning_retry_cap))
         try:
             return await self._call_model_once(
@@ -1191,17 +1227,17 @@ class LLMClient:
 
                     if resp.status != 200:
                         error_text = await resp.text()
+                        # 2026-12-08: quota 判定必须在 raise 之前——旧实现 raise 先行导致
+                        # 402/非429 余额错误永远到不了黑名单块（dead code），死模型每轮被重试。
+                        if (resp.status == 402) or _is_quota_error_body(error_text):
+                            logger.warning(
+                                f"🚫 模型 {model} 余额/额度不可用（HTTP {resp.status}），"
+                                f"加入黑名单且**不**触发全局冷却: {error_text[:120]}")
+                            LLMClient._blocked_models.add(model)
+                            raise RuntimeError(f"quota exhausted (HTTP {resp.status}): {error_text[:150]}")
                         logger.error(f"❌ API 返回错误 {resp.status}: {error_text[:200]}")
                         raise RuntimeError(f"API error {resp.status}: {error_text[:100]}")
-                        # 402 when a normal failure => Do not enter _blocked_models, do not trigger global cooling => The same dead
-                        # **Do not** set global cooling (otherwise, a dead model will freeze the entire model pool).
-                        _perm_quota = (resp.status == 402) or _is_quota_error_body(error_text)
-                        if _perm_quota:
-                            LLMClient._blocked_models.add(model)
-                            logger.warning(
-                                f"🚫 模型 {model} 额度/余额不可用（HTTP {resp.status}），"
-                                f"加入黑名单且**不**触发全局冷却: {error_text[:120]}")
-                            raise RuntimeError(f"quota exhausted (HTTP {resp.status}): {error_text[:150]}")
+
 
 
                     data = await resp.json()

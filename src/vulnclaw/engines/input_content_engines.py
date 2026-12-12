@@ -1348,7 +1348,14 @@ class InfoLeakEngine(BaseEngine):
         # "password for X is <token>"。SENSITIVE_PATHS 全是探测路径，根页不在其中；
         # 根页正文此前从未被 _extract_sensitive_data 扫过 ⇒ 该形态永远 MISS。
         try:
-            _root_resp = await async_get(base_url or (base_url + "/"), session=session, timeout=5)
+            if _self_url:
+                # self 命中目标的根页首扫与 _self_url 直检同 URL —— 跳过防重复请求
+                _root_status = 0
+                _root_text = ""
+                _root_headers = {}
+                _root_matches = {}
+            else:
+                _root_resp = await async_get(base_url or (base_url + "/"), session=session, timeout=5)
             if isinstance(_root_resp, tuple):
                 _root_status, _root_text, _root_headers = _root_resp
             else:

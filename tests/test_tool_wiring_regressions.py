@@ -2091,7 +2091,8 @@ def test_tempfile_never_falls_back_to_repo_root():
     )
     proc = subprocess.run(
         [sys.executable, "-B", "-c", code],
-        cwd=str(root), capture_output=True, text=True, timeout=180,
+        # stdin=DEVNULL：pytest capture 下 std 句柄失效（WinError 6 根因）
+        cwd=str(root), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,
         encoding="utf-8", errors="replace",
     )
     assert proc.returncode == 0, f"子进程导入失败: {proc.stderr[:500]}"

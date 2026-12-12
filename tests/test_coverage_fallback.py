@@ -195,7 +195,8 @@ _POOL_ONLY_ENGINES = (
     "stored_tracker",
     "subdomain_takeover",
     "tls_security",
-    "weak_credential",
+    # 2026-12-11 R10.10：weak_credential 移出池外清单——它早已登记
+    # PRIORITY_P1（engine_priority 轮转池内），池外提前排序对它不再适用。
 )
 
 

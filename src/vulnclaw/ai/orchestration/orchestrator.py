@@ -31,12 +31,23 @@ from .rate_limiter import get_rate_limiter
 from .batch_processor import BatchProcessor
 from .local_filter import get_local_filter
 from .smart_queue import SmartTaskQueue
+from .bandit import key_from_finding
+# Round54：服务器名单（显式列举，不含 PHP/ASP.NET/Node.js 等应用栈——
+# _SERVER_TOKEN_MAP 值集混有 X-Powered-By 产物，整集过滤会误杀语言经验）
+_SERVER_TECH_TOKENS = frozenset({
+    "Nginx", "Apache", "IIS", "Caddy", "LiteSpeed", "Tomcat", "Jetty",
+    "Gunicorn", "uWSGI", "Kestrel", "OpenResty", "Envoy", "HAProxy",
+    "Lighttpd", "Traefik", "WildFly", "WebLogic", "WebSphere",
+})  # SP16.1 命中回注（Round29：模块级函数，修复 self._bandit.key_from_finding AttributeError 被吞）
 from .provider_balancer import get_balancer
 from vulnclaw.engines.input_engines import BusinessLogicEngine
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 _ACTIVE_ORCHESTRATOR = None
+# Round111: 硬墙钟 cancel 时序缺口——wait_for 先 cancel 再 deregister，scan_main 侧 dump
+# 读快照时 _ACTIVE 已 None。置 None 前缓存引用，读侧 fallback 保证 partial 快照不蒸发。
+_LAST_ORCHESTRATOR = None  # noqa: E501 - 下次 run 覆盖；仅作为快照兜底引用
 _FINDING_SNAPSHOT_HOOKS = []
 
 
@@ -46,9 +57,35 @@ def register_finding_snapshot_hook(fn):
         _FINDING_SNAPSHOT_HOOKS.append(fn)
 
 
+def snapshot_funnel_ledger():
+    """返回当前活跃扫描的命中漏斗账本快照（dict|None）；无活跃扫描/无账本返回 None。
+
+    2026-12-07（Round86，18785 轮 SIGKILL 实证）：_funnel_summary() 只在终稿门
+    （phases_verify._apply_final_review_gate 尾部）落盘，进程被硬杀时账本整轮丢失
+    —— partial 快照保住了 finding 却保不住账本。此处提供账本读取口径，供
+    scan_runner.write_partial_snapshot 在 partial 落盘时顺带 append 账本行，
+    使"进程被杀轮"也有可对账的漏斗记录（partial_snapshot 语义标注）。
+    """
+    sys_ref = _ACTIVE_ORCHESTRATOR or _LAST_ORCHESTRATOR  # Round111: cancel 后 fallback
+    if sys_ref is None:
+        return None
+    f = getattr(sys_ref, "_funnel", None)
+    if not isinstance(f, dict) or not f:
+        return None
+    try:
+        snap = dict(f)
+        snap["dropped"] = dict(f.get("dropped") or {})
+        snap["target"] = str(getattr(sys_ref, "target", "") or "")
+        snap["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        snap["partial_snapshot"] = True
+        return snap
+    except Exception:  # noqa: BLE001 - 账本快照失败不得影响 partial 报告
+        return None
+
+
 def snapshot_partial_findings():
     """返回当前活跃扫描已落地 + 待验证 finding 的去重副本；无活跃扫描返回 []。"""
-    sys_ref = _ACTIVE_ORCHESTRATOR
+    sys_ref = _ACTIVE_ORCHESTRATOR or _LAST_ORCHESTRATOR  # Round111: cancel 后 fallback
     if sys_ref is None:
         return []
     out, seen = [], set()
@@ -74,6 +111,26 @@ def snapshot_partial_findings():
             seen.add(k)
             out.append(dict(f))
         except Exception:  # noqa: BLE001 - Snapshots must never drag down the main process
+            continue
+    return out
+
+
+def snapshot_pending_review():
+    """硬墙钟 partial 披露用：返回当前活跃扫描 pending_review 台账条目的完整副本。
+
+    Round99: hardwall partial 此前只经 snapshot_partial_findings 抽裸 finding，
+    reason/hint/extra 审计元数据随进程死蒸发（第 15 轮 12 条静态降级条目无落盘实证）。
+    与 _finds 同源单例 _ACTIVE_ORCHESTRATOR，无活跃扫描返回 []。
+    """
+    sys_ref = _ACTIVE_ORCHESTRATOR or _LAST_ORCHESTRATOR  # Round111: cancel 后 fallback
+    if sys_ref is None:
+        return []
+    out = []
+    for _row in list(getattr(sys_ref, "_pending_review", []) or []):
+        try:
+            if isinstance(_row, dict):
+                out.append(dict(_row))
+        except Exception:  # noqa: BLE001 - one bad row must not break the snapshot
             continue
     return out
 
@@ -257,6 +314,13 @@ def _recon_wall_share(wall_total_s: float) -> float:
     if _w <= 0:
         return 0.40
     if _w >= 5400.0:
+        return 0.40
+    if _w <= 0:
+        return 0.40
+    if _w < 300.0:
+        # 2026-12-08（R132 破案）：超短档 0.22 份额让 recon 只剩 33s（R132 21s 实测
+        # 连静态端点收割都没跑完）。超短档给 0.40——recon 是端点候选唯一来源，
+        # 侦察饿死 = 攻击段零任务（R132 sqli/xss/lfi 全零实证）。
         return 0.40
     if _w <= 1500.0:
         return 0.22
@@ -1992,7 +2056,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             # Scan call → getattr guard to prevent AttributeError from piercing the entire global scan line.
             if getattr(self, "_bandit", None) is not None:
                 try:
-                    self._bandit.record(self._bandit.key_from_finding(finding), hit=True)
+                    self._bandit.record(key_from_finding(finding), hit=True)
                 except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     logger.debug("[SP16.1] bandit hit 回注失败，跳过", exc_info=True)
             if getattr(self, "_checkpoint", None) is not None:
@@ -2599,6 +2663,11 @@ class V100Orchestrator(FindingEvidenceMixin):
         if _dyn and _dyn > 0:
             self._phase_budgets[name] = int(_dyn)
             logger.info(f"   [deadline] {name} 阶段预算(自适应): {self._phase_budgets[name]}s")
+        elif float(getattr(self, "_wall_deadline_ts", 0.0) or 0.0) > 0:
+            # 2026-12-08（R132 破案）：全局墙钟把预算夹到 0 ⇒ 墙钟判死。init 时
+            # 预填的静态 floor（phase_timeout_recon_s=900 等）不能绕过这个判决，
+            # 否则阶段照跑（R130 recon 51s 靠此漏洞漏网）而墙钟审计说它该死。
+            self._phase_budgets[name] = 0
         budget = self._phase_budgets.get(name, 0)
         if not budget:
             # 两种 0 的语义必须分开（2026-11-18）：
@@ -2847,6 +2916,50 @@ class V100Orchestrator(FindingEvidenceMixin):
         except Exception as _e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"[P5-1] 恢复 agent 记忆失败: {_e}")
 
+    async def _midwave_cull(self) -> int:
+        """Round64: 中途换阵 helper——degraded host + 本轮 WAF defer 记录存在时，
+
+        按引擎批量出队 pending 中降级引擎族（非 P0）任务（AI 复评 + 记账）。
+        Round63 定性：deadline enforcer 清队永远抢先吃掉 pending，drain 补跑轮
+        的 midwave 块（前提 pending>0）永不进入——换阵设计从未上过战场。
+        把换阵提前到 deadline 清队前，被砍任务记 dropped（有账）而非 failed（判败）。
+        返回出队数（0=未触发/失败，fail-soft 永不抛）。
+        """
+        try:
+            from vulnclaw.core.waf_sentinel import degraded_hosts as _mw_deg
+            _mw_degraded = _mw_deg()
+            _mw_deferred = int(getattr(self, "_waf_deferred", 0) or 0)
+            if not (_mw_degraded and _mw_deferred > 0):
+                return 0
+            from vulnclaw.core.engine_plan import build_midwave_plan
+            _mw_pend_counts: dict = {}
+            try:
+                for _pt in getattr(self.task_queue, "_pending_tasks", {}).values():
+                    _pe = str((getattr(_pt, "task_data", {}) or {}).get("engine", "") or "")
+                    if _pe:
+                        _mw_pend_counts[_pe] = _mw_pend_counts.get(_pe, 0) + 1
+            except Exception:  # noqa: BLE001 - 分布统计失败 → 空分布（AI 层降级，兜底集仍生效）
+                _mw_pend_counts = {}
+            _mw_plan = await build_midwave_plan(
+                _mw_deferred, _mw_degraded, _mw_pend_counts,
+                [getattr(e, "name", "") for e in (self.engines or [])],
+            )
+            _mw_cull = set(_mw_plan.get("cull") or [])
+            _mw_n = 0
+            if _mw_cull and hasattr(self.task_queue, "cull_by_engine"):
+                _mw_n = await self.task_queue.cull_by_engine(
+                    _mw_cull, reason="engine_plan_midwave")
+            if _mw_n:
+                logger.warning(
+                    f"   [EnginePlan] 中途换阵生效（source={_mw_plan.get('source')}）："
+                    f"降级 host {set(_mw_degraded.keys())} defer={_mw_deferred} "
+                    f"→ 按引擎批量出队 {_mw_n} 个任务"
+                )
+            return _mw_n
+        except Exception as _mw_exc:  # noqa: BLE001 - 换阵失败照常执行（fail-soft）
+            logger.debug(f"[EnginePlan] 中途换阵失败（照常）: {_mw_exc}")
+            return 0
+
     async def run(self) -> Dict:
         # Plugin event timing benchmark (contract v1): for use with on_scan_end's elapsed_seconds
         self._plugin_scan_t0 = time.monotonic()
@@ -2866,6 +2979,11 @@ class V100Orchestrator(FindingEvidenceMixin):
         # （120~600s），verify 占 60%、report 占 40%。
         self._wall_tail_s = (
             min(600.0, max(120.0, _wall_total * 0.25)) if _wall_total > 0 else 0.0)
+        # 2026-12-08（R132 破案）：超短档（<300s）120s 预留吃掉 80% 墙钟，recon 只剩
+        # 21s 被 SH17.1 掐死 ⇒ sqli/xss/lfi 全零（R132 实证）。短档按 20% 给尾巴，
+        # 下限 30s 保住 report 最小渲染时间。
+        if 0 < _wall_total < 300.0:
+            self._wall_tail_s = min(120.0, max(30.0, _wall_total * 0.2))
         self._wall_report_reserve_s = self._wall_tail_s
         if self._wall_deadline_ts:
             logger.info(
@@ -2876,6 +2994,16 @@ class V100Orchestrator(FindingEvidenceMixin):
             reset_oob_breaker()
         except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug("reset_oob_breaker 调用失败（不影响扫描）")
+        # 2026-12-09 施工②（R151 dig 报告 P0-2）：本地 OOB 回环启用下沉到编排器。
+        # 此前只有 CLI 路径（scan_runner._phase_startup_selfcheck）启用本地回环，
+        # 编排器被 MCP/dashboard 等非 CLI 入口直接驱动时盲打引擎永远拿不到回环
+        # 通道（ssrf-blind/cmdi-blind 零发现的接线层根因之一）。幂等：CLI 路径
+        # 先启用过 → enable_local_oob 再次调用返回同一 base，无副作用。
+        try:
+            from vulnclaw.core.oob_channel import maybe_enable_local_oob_for_target as _meo
+            _meo(str(getattr(self, "target", "") or ""))
+        except Exception as _oob_local_exc:  # noqa: BLE001 - T15: 编排容错路径
+            logger.debug(f"本地 OOB 回环启用跳过: {_oob_local_exc}")
         # 2026-11-16 production fix: request the OOB collaborator domain once
         # at scan start. _collaborator_domain was only initialized to None and
         # never assigned, so engines (cmdi/ssrf) never got interactsh_domain
@@ -2952,6 +3080,14 @@ class V100Orchestrator(FindingEvidenceMixin):
                 max_size=2000, bandit=self._bandit,
                 budget_reserve=(float(settings.queue_budget_requests)
                                 if settings.queue_budget_requests else None),
+                # Round16：v2 bandit 键 tech 维度供给（惰性，brief 后到也安全）
+                # Round54：tech_stack[0] 是字母序最小项（Nginx < PHP），多栈目标时
+                # bandit 键 tech 段恒吃服务器名、语言/框架经验永不入键。改为
+                # 「语言/框架优先」：跳过服务器映射名取第一个应用栈项，回退首项。
+                tech_provider=lambda: (lambda _v: [_v] if _v else [])(
+                    next((t for t in (getattr(self, "_recon_brief", {}) or {}).get("tech_stack") or []
+                         if str(t) not in _SERVER_TECH_TOKENS),
+                        ((getattr(self, "_recon_brief", {}) or {}).get("tech_stack") or [None])[0])),
             )
             self._live_intake = LiveIntake()
             set_live_intake(self._live_intake)
@@ -2994,6 +3130,26 @@ class V100Orchestrator(FindingEvidenceMixin):
                     await self._run_phase_timeboxed("recon", self._recon())
                 finally:
                     self._record_phase_timing("recon", _pt)
+            # AI 开局规划（engine_plan，2026-12-06）：recon 情报 → 处方单 → 过滤引擎集。
+            # 分层：确定性指纹路由 + ai_three_layer 开启时 LLM 复核 + P0 兜底永不砍。
+            # fail-soft：任何失败不过滤（等价现状），绝不阻断 recon→taskgen 主链。
+            try:
+                from vulnclaw.core.engine_plan import (
+                    apply_engine_plan as _apply_engine_plan,
+                    build_engine_plan as _build_engine_plan,
+                )
+                _engine_plan = await _build_engine_plan(
+                    getattr(self, "_recon_brief", None) or {},
+                    [getattr(e, "name", "") for e in (self.engines or [])],
+                    str(getattr(self, "scan_profile_name", "") or ""),
+                )
+                self._engine_plan = _engine_plan
+                _n_dropped = _apply_engine_plan(self, _engine_plan)
+                if not _n_dropped:
+                    logger.debug("[EnginePlan] 开局规划无裁剪（enable 建议已在集内）")
+            except Exception as _ep_exc:  # noqa: BLE001 - 开局规划失败不过滤（等价现状）
+                self._engine_plan = {}
+                logger.debug(f"[EnginePlan] 开局规划失败（不过滤）: {_ep_exc}")
             _pt = time.monotonic()
             async with self._stage("taskgen"):
                 try:
@@ -3043,6 +3199,14 @@ class V100Orchestrator(FindingEvidenceMixin):
                             _left = 0
                         if _left <= 0:
                             break
+                        # 2026-12-06 中途换阵（midwave）：Round64 抽为 _midwave_cull helper
+                        # （deadline enforcer 清队前也调用——Round63 定性：否则清队抢先吃
+                        # pending，换阵永不触发）。fail-soft：任何失败照常补跑（等价现状）。
+                        _mw_n = await self._midwave_cull()
+                        if _mw_n:
+                            _left = int(self.task_queue.pending_count())
+                            if _left <= 0:
+                                continue
                         logger.warning(
                             f"   [deadline] scan drain 回头补跑第 {_resume + 1} 轮: "
                             f"仍有 {_left} 个未执行任务（原先会被直接丢弃/成孤儿）"
@@ -3173,7 +3337,7 @@ class V100Orchestrator(FindingEvidenceMixin):
 
 async def run_v100_scan(target: str, session, max_tasks: int = None, initial_qps: int = None, resume: bool = False,
                         profile: str = "", adaptive: bool = False) -> Dict:
-    global _ACTIVE_ORCHESTRATOR
+    global _ACTIVE_ORCHESTRATOR, _LAST_ORCHESTRATOR
     system = V100Orchestrator(target, session, max_tasks, initial_qps, resume=resume, profile=profile,
                               adaptive=adaptive)
     _ACTIVE_ORCHESTRATOR = system
@@ -3181,5 +3345,6 @@ async def run_v100_scan(target: str, session, max_tasks: int = None, initial_qps
         return await system.run()
     finally:
         _ACTIVE_ORCHESTRATOR = None
+        _LAST_ORCHESTRATOR = system  # Round111: deregister 前缓存，partial 快照兜底
 
 __all__ = ['V100Orchestrator', 'run_v100_scan']

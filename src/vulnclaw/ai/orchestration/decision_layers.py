@@ -13,7 +13,7 @@ Strategic（战略层）→ Tactical（战术层）→ Operational（执行层�
 接入方式（零回归）：规划结果以**任务字段注入**形式进入系统
 （`strategic_priority` / `suggested_engines`），与既有 `memory_boost` 注入机制
 同构 —— 不触碰任何调度/执行逻辑，消费端可渐进接入。开关
-`settings.ai_three_layer=False` 默认关，关闭时不产生任何副作用。
+`settings.ai_three_layer` 默认开启（2026-12-06 用户裁决 AI 增强默认启动）；显式置 False 时关闭且不产生任何副作用。
 
 纪律：任何 LLM 失败/超时 → 回退确定性启发式；启发式亦空 → 返回空计划；
 本模块所有函数**永不抛异常**。
@@ -197,7 +197,7 @@ def inject_strategic_fields(tasks: List[Any], plan: Dict[str, Any]) -> int:
 
 
 def three_layer_enabled() -> bool:
-    """开关读取（默认关；任何异常视为关）。"""
+    """开关读取（默认开；任何异常视为关 = fail-safe 保守回退）。"""
     try:
         from vulnclaw.core.settings import settings
         return bool(settings.ai_three_layer)

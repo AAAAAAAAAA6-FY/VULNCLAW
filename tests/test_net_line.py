@@ -133,6 +133,7 @@ def _start_lab(proto: str, port: int) -> subprocess.Popen:
         [sys.executable, str(_TCP_LAB), "--port", str(port), "--proto", proto],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         cwd=str(_REPO),
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
 
 

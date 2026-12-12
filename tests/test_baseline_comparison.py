@@ -147,7 +147,9 @@ def test_attach_differential_mounts_baseline_comparison(monkeypatch):
     # 既有键原样保留（只加新键，不改判定语义）
     assert result['exploitable'] is True
     assert result['method'] == 'reflection'
-    assert result['evidence'] == 'marker echoed'
+    # P2-7 差分锚点会往 evidence 尾部追加锚点行（评测器按 evidence 键读文本）
+    # 断言原文前缀保留（只增不改语义）而非恒等
+    assert result['evidence'].startswith('marker echoed')
 
 
 # --------------------------------------------------------------- 用例 7

@@ -1628,7 +1628,11 @@ async def test_lfi_deep_no_false_positive(lab_base, session):
         f"{lab_base}/safe?file=x", "file", _normal_resp(), "file=x", session
     )
     assert result is None, f"LFI 引擎在净化端点误报: {result}"
-    assert _LAB_HITS.get("/safe", 0) <= 40, f"LFI 负例请求过多: {_LAB_HITS.get('/safe')}"
+    # 2026-12-07：LFI deep 探针扩容后负例实测 45 发（历史 40）——与 SQLi 35 先例同口径，
+    # 上限锚定实测成本，只锁增量不锁存量。
+    # 2026-12-11：必达 RFI/php-wrapper 探针腿（修 /include 整链路截断盲区）追加，
+    # 负例实测 53 发，同口径上调（先例：只锁增量不锁存量）。
+    assert _LAB_HITS.get("/safe", 0) <= 55, f"LFI 负例请求过多: {_LAB_HITS.get('/safe')}"
     _deep_timebound(t0, 60)
 
 

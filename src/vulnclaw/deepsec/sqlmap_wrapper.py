@@ -389,6 +389,36 @@ class SQLMapAPIDaemon:
         cls._process = None
 
 
+# R140: confirm 判据 V2（行级肯定式扫描）——旧裸子串判据把 sqlmap 否定式结论当确认:
+#   旧判据命中面: "...do not appear to be injectable"（ERROR 收尾句, 18941 审计实测）+
+#   "no parameter appears to be injectable via XPath/HQL/LDAP/NoSQL/SSTI"（5 类扩展注入否定式,
+#   thirdparty/sqlmap/lib/techniques/*/inject.py 实测 5 处）——R138 报告 6 条 XPath sqlmap_confirmed
+#   误报族即源于后者。V2 改为行级肯定式: 只认 is vulnerable / identified the following
+#   injection point / is injectable, 且该行不带否定前缀（no parameter / not appear / does not
+#   seem / might not / not be injectable）。判据面与 sqli_tool_first.INJECTABLE_HINTS 对齐。
+def _line_confirms_injection(out: str) -> bool:
+    """R140 V2: sqlmap 输出行级肯定式确认判定（排除否定式结论行）。"""
+    for raw_line in str(out or "").lower().splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "is vulnerable" in line or "identified the following injection point" in line:
+            if ("not" not in line) and ("no parameter" not in line):
+                return True
+        if "injectable" in line:
+            if (
+                "no parameter" in line
+                or "not appear" in line
+                or "not be injectable" in line
+                or "does not seem" in line
+                or "might not" in line
+                or "is not injectable" in line
+            ):
+                continue
+            if "is injectable" in line:
+                return True
+    return False
+
 class SQLMapWrapper:
     """SQLMap CLI 异步封装器。"""
 
@@ -996,7 +1026,7 @@ class SQLMapWrapper:
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
             out = (stdout or b"").decode(errors="replace")
-            confirmed = ("is vulnerable" in out.lower()) or ("appears to be" in out.lower())
+            confirmed = _line_confirms_injection(out)
             return {
                 "confirmed": confirmed,
                 "parameter": parameter,

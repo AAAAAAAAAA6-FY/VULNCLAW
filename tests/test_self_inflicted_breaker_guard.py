@@ -223,3 +223,54 @@ def test_guard_detects_the_original_defect_shape():
 
     guarded = any(_guarded_by_self_inflicted(h) for h in generic)
     assert not guarded, "结构判据把裸调形态误判成「有守卫」⇒ 判据本身失效"
+
+
+# ============================================================
+# R12-③ 目标失联快速检测 —— 传输层连击登记（loopback 也覆盖）
+# ============================================================
+class TestTransportFailStreak:
+    """熔断豁免 ≠ 观测豁免：127.0.0.1 容器死亡必须能从快照读出。"""
+
+    def setup_method(self):
+        from vulnclaw.core import utils as U
+        U._TRANSPORT_FAILS.clear()
+
+    def teardown_method(self):
+        from vulnclaw.core import utils as U
+        U._TRANSPORT_FAILS.clear()
+
+    def test_loopback_failures_are_recorded(self):
+        """127.0.0.1 连续失败照常登记（熔断豁免目标的观测盲区补齐）。"""
+        from vulnclaw.core import utils as U
+        for _ in range(9):
+            U.note_transport_observation("http://127.0.0.1:9091/x", False)
+        snap = U.transport_health_snapshot()
+        assert "127.0.0.1" in snap, snap
+        assert snap["127.0.0.1"]["streak"] == 9.0
+        assert snap["127.0.0.1"]["tier"] == 1.0
+
+    def test_success_resets_streak(self):
+        """任一成功观测 ⇒ 连击清零（快照不再报 tier）。"""
+        from vulnclaw.core import utils as U
+        for _ in range(10):
+            U.note_transport_observation("http://127.0.0.1:9091/x", False)
+        U.note_transport_observation("http://127.0.0.1:9091/x", True)
+        snap = U.transport_health_snapshot()
+        assert snap.get("127.0.0.1") is None, snap
+
+    def test_critical_tier_threshold(self):
+        """连击达 critical 阈值 ⇒ tier=2（心跳按重档告警）。"""
+        from vulnclaw.core import utils as U
+        for _ in range(U._TRANSPORT_FAIL_CRITICAL):
+            U.note_transport_observation("http://10.9.9.9:8080/x", False)
+        snap = U.transport_health_snapshot()
+        assert snap["10.9.9.9"]["tier"] == 2.0
+
+    def test_snapshot_never_raises_and_fifos(self):
+        """快照永不抛错；登记表 FIFO 限幅不膨胀。"""
+        from vulnclaw.core import utils as U
+        for i in range(U._TRANSPORT_FAILS_MAX + 10):
+            U.note_transport_observation(f"http://host{i}:80/", False)
+        assert len(U._TRANSPORT_FAILS) <= U._TRANSPORT_FAILS_MAX
+        snap = U.transport_health_snapshot()
+        assert isinstance(snap, dict)

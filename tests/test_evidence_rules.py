@@ -448,6 +448,7 @@ def test_bundled_seed_library_exists_and_layered_load(tmp_path):
     probe = subprocess.run(
         ["git", "check-ignore", "-v", str(bf)],
         capture_output=True, text=True, cwd=str(bf.parents[3]),
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert probe.returncode == 1, probe.stdout
     # 分层：默认加载 = SEED → bundled → runtime overlay；显式目录只剩 SEED+该目录

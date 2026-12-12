@@ -81,7 +81,9 @@ async def _tier_ask_ai(orch, tier, prompt, system, temperature, max_tokens, usag
                 max_tokens=max_tokens,
                 wrap_data=True,
                 retries=2,
-                use_cache=False,
+                # R142: 粗筛批量 prompt 高度同质（同靶同引擎同模板），开语义缓存——
+                # R142 扫描实测 AI 请求层缓存命中 0 次（15.6K 调用全 miss）。
+                use_cache=True,
                 usage_site=usage_site or None,
             ),
             timeout=float(settings.ai_router_timeout),

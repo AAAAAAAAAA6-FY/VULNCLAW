@@ -101,6 +101,8 @@ class ProviderBalancer:
     _PROVIDER_HINTS = (
         ("glm", "zhipu"), ("charglm", "zhipu"), ("cogview", "zhipu"),
         ("qwen", "aliyun"), ("qwq", "aliyun"),
+        ("deepseek", "siliconflow"),  # R141: deepseek 官方 key 落在 AI_MODEL_CONFIGS["siliconflow"]，deepseek* 模型必须能归组
+        ("buddy", "buddy"),  # R145: 本地 workbuddy 代理(AI_MODEL_CONFIGS["buddy"])，buddy:* 模型归组
         ("claude", "gateway"),
     )
 
@@ -115,6 +117,10 @@ class ProviderBalancer:
         if not m:
             return None
         for k, cfg in self.providers.items():
+            # R141: 排除 <provider>::<model> 兄弟条目 —— 精确匹配只能落在基条目上,
+            # 否则兄弟条目抢先命中, 返回的 key 归属到兄弟而非 provider 本体。
+            if "::" in k:
+                continue
             if str(cfg.get("model", "")).strip() == m:
                 return k
         low = m.lower()
@@ -123,6 +129,33 @@ class ProviderBalancer:
                 return pkey
         if "/" in m and "openrouter" in self.providers:
             return "openrouter"
+        # R141: hint 前缀未命中时, 按 AI_MODEL_CONFIGS 声明的 models 反查归属(与
+        # core.py _declared_provider_for 同口径)——否则换 provider 后新模型名
+        # 解析不出归属, _expand_enabled_models 直接 continue, 档位路由全灭。
+        try:
+            cfgs = settings.ai_model_configs or {}
+            want = low
+            for provider_key, cfg in cfgs.items():
+                if not isinstance(cfg, dict):
+                    continue
+                declared = cfg.get("models") or cfg.get("model_ids") or []
+                if isinstance(declared, str):
+                    _s = declared.strip()
+                    if _s.startswith("["):
+                        import json as _json
+                        try:
+                            declared = _json.loads(_s)
+                        except Exception:  # noqa: BLE001
+                            declared = [x.strip().strip('"').strip("'")
+                                        for x in _s.strip("[]").split(",") if x.strip()]
+                    else:
+                        declared = [declared]
+                if isinstance(declared, (list, tuple)):
+                    for item in declared:
+                        if str(item or "").strip().lower() == want:
+                            return provider_key
+        except Exception:  # noqa: BLE001 - 归属判定容错, 失败按原样返回 None
+            pass
         return None
 
     def _expand_enabled_models(self) -> None:
@@ -349,7 +382,7 @@ class ProviderBalancer:
             return []
         try:
             models = resolve_model_aliases(codes)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 别名解析失败按原样透传（codes 已是合法模型名列表）
             models = [str(c) for c in codes]
         wanted = {str(m).strip() for m in models if str(m).strip()}
         return [k for k, cfg in self.providers.items() if str(cfg.get("model", "")).strip() in wanted]
@@ -404,7 +437,7 @@ class ProviderBalancer:
                 )
                 return await self.get_client()
             return await self._select_client(keys)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 档位路由异常回退全量池选路，服务可用性优先于路由精度
             logger.debug(f"[tier-router] 档位路由异常，回退全量池: {exc}")
             return await self.get_client()
 

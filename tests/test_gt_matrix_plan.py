@@ -21,6 +21,7 @@ PY = sys.executable
 def _run(args, cwd=ROOT):
     return subprocess.run([PY, '-X', 'utf8'] + args, cwd=str(cwd),
                           capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
                           encoding='utf-8', errors='replace')
 
 

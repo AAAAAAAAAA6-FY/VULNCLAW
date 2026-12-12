@@ -13,6 +13,7 @@
 import logging
 import sys
 import os
+import time
 import json
 import re
 import threading
@@ -270,8 +271,17 @@ def audit_suppressed(site: str = "", **extra) -> str:
             f"suppressed exception [{exc_type or '?'}] {resolved_site}: {exc_msg}")
 
         # 2) Structured audit logging (append JSONL; silent failure, does not affect business)
+        # 2026-12-07 Round73: 体积轮转——审计文件无限追加曾涨到 104MB；超 64MB 改名归档（task_ledger 先例同款）
         try:
             with _SUPPRESSED_AUDIT_LOCK:
+                try:
+                    if os.path.exists(_SUPPRESSED_AUDIT_PATH) and os.path.getsize(_SUPPRESSED_AUDIT_PATH) > 64 * 1024 * 1024:
+                        os.replace(
+                            _SUPPRESSED_AUDIT_PATH,
+                            _SUPPRESSED_AUDIT_PATH.replace(".jsonl", "") + "." + str(int(time.time() * 1000)) + ".jsonl",
+                        )
+                except Exception:  # noqa: BLE001 - 轮转失败不影响本次写入
+                    pass
                 with open(_SUPPRESSED_AUDIT_PATH, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(event, ensure_ascii=False) + "\n")
         except Exception:  # noqa: BLE001 - Audit logging failure does not affect the main process

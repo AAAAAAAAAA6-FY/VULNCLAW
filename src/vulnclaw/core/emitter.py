@@ -250,6 +250,11 @@ def _build_contracts() -> Dict[str, FindingContract]:
     add("缓存键污染-参数反射(evil)", "Medium")
     add("缓存键污染-可缓存参数", "High")
 
+    # ---- R10: stored_param_chain / second_order_injection 迁移入闸 ----
+    add("StoredXSS(GET-param chain)", "High")
+    add("SQL二次注入(存储型)", "High")
+    add("Second-order injection (stored quote breaks readback query)", "High")
+
     return contracts
 
 

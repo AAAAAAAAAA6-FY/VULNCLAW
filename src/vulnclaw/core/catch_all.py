@@ -32,7 +32,8 @@ from vulnclaw.core.logger import logger
 
 __all__ = ["get_baseline", "matches_baseline", "is_catch_all", "invalidate",
            "record_suppressed", "get_suppressed",
-           "fingerprint_urls", "same_content_groups", "fold_plan"]
+           "fingerprint_urls", "same_content_groups", "fold_plan",
+           "same_signature_fold"]
 
 _BASELINES: Dict[str, Dict[str, Any]] = {}
 _TTL_S = 600.0
@@ -118,7 +119,8 @@ async def get_baseline(base_url: str, session=None, ttl_s: float = _TTL_S) -> Op
         return None
 
 
-def matches_baseline(baseline: Optional[Dict[str, Any]], status: Any, body: Any) -> bool:
+def matches_baseline(baseline: Optional[Dict[str, Any]], status: Any, body: Any,
+                     url: str = "") -> bool:
     """候选响应是否与 catch-all 基线同签名（同状态 + 同长度或同哈希）。
 
     只在基线本身像 HTML 时才判（避免把 JSON API 的正常同长响应误判成兜底页）。
@@ -135,6 +137,17 @@ def matches_baseline(baseline: Optional[Dict[str, Any]], status: Any, body: Any)
             return True
         blen = int(baseline.get("len") or 0)
         tol = max(2, int(blen * 0.005))
+        # R146 路径长度补偿：兜底页嵌入请求路径 ⇒ 响应长度随路径长度线性变化。
+        # 实测：基线探测路径 34B、端点路径 2B，同一兜底壳 len 209 vs 177，
+        # 0.5% 容忍判 False 漏抓。补偿 = 2×|端点路径长 − 基线探测路径长|。
+        if url:
+            try:
+                from urllib.parse import urlparse as _up
+                _ep = len(_up(str(url)).path or "")
+                _bp = len(_up(str(baseline.get("probe") or "")).path or "")
+                tol += 2 * abs(_ep - _bp)
+            except Exception:  # noqa: BLE001 - 补偿失败按原容忍
+                pass
         return abs(len(raw) - blen) <= tol
     except Exception:  # noqa: BLE001 - fail-open
         return False
@@ -251,3 +264,76 @@ def fold_plan(groups: Dict[str, List[str]]) -> Dict[str, str]:
         for u in ordered[1:]:
             plan[u] = rep
     return plan
+
+
+async def same_signature_fold(urls: List[str], session=None, limit: int = 64,
+                              concurrency: int = 4, timeout: float = 6.0) -> Dict[str, str]:
+    """R146: 同签名折叠——把与 host catch-all 基线同签名的端点折叠到「第一个非兜底代表」。
+
+    与 same_content_groups（精确 sha256 同内容）互补：兜底页嵌路径/查询时内容微变
+    （R142 靶 7 端点每端点独立回显），sha256 分组抓不住，但 matches_baseline 的
+    状态+长度容忍（≤2B 或 0.5%）签名能抓住。
+
+    语义：
+    - 每个 host 取一次基线（get_baseline, TTL 缓存）；
+    - 与基线同签名 ⇒ 该端点"实际不存在"，折叠到**同 host 内第一个非兜底端点**；
+    - 全 host 都兜底 ⇒ 首端点作代表（其余折叠到它），代表自身不折叠；
+    - "/" 根端点不折叠（永远是代表）；
+    - fail-open：任何异常/取不到基线/非 HTML 基线 ⇒ 该 URL 不折叠。
+    """
+    out: Dict[str, str] = {}
+    todo: List[str] = []
+    seen = set()
+    for u in (urls or []):
+        s = str(u or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        try:
+            from urllib.parse import urlparse as _up
+            if (_up(s).path or "/").strip("/") == "":
+                continue  # "/" 根端点永远是代表, 不折叠
+        except Exception:  # noqa: BLE001
+            pass
+        todo.append(s)
+    todo = todo[:max(0, int(limit))]
+    if not todo:
+        return out
+
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+    is_fallback: Dict[str, bool] = {}
+
+    async def _probe(u: str) -> None:
+        async with sem:
+            try:
+                from vulnclaw.core.utils import async_get
+                base = await get_baseline(u, session=session)
+                if not base or not base.get("html"):
+                    is_fallback[u] = False
+                    return
+                resp = await async_get(u, session=session, timeout=timeout, no_retry=True)
+                if isinstance(resp, tuple) and len(resp) >= 2:
+                    st_, text = resp[0], resp[1] or ""
+                else:  # pragma: no cover
+                    st_, text = resp.status, await resp.text()
+                is_fallback[u] = matches_baseline(base, st_, text, url=u)
+            except Exception:  # noqa: BLE001 - fail-open: 不折叠
+                is_fallback[u] = False
+
+    await asyncio.gather(*[_probe(u) for u in todo], return_exceptions=True)
+
+    # 代表选取：按 host 分组, 第一个"非兜底"端点作代表; 全兜底则最短端点为代表。
+    by_host: Dict[str, List[str]] = {}
+    for u in todo:
+        by_host.setdefault(_host_key(u), []).append(u)
+    for host, members in by_host.items():
+        ordered = sorted(members, key=lambda u: (len(u), u))
+        rep = next((u for u in ordered if not is_fallback.get(u)), None)
+        if rep is None:
+            if len(ordered) < 2:
+                continue  # 单端点全兜底, 无意义
+            rep = ordered[0]
+        for u in ordered:
+            if u != rep and is_fallback.get(u):
+                out[u] = rep
+    return out

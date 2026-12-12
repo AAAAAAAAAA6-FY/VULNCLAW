@@ -177,7 +177,14 @@ async def test_lfi_no_fp_on_empty_body(adv_base, session):
     t0 = time.monotonic()
     result = await eng.check(f"{adv_base}/adv/empty?file=x", "file", _normal(), "file=x", session)
     assert result is None, f"LFI 引擎在空体响应误报: {result}"
-    _assert_bounded("/adv/empty", 20)
+    # 2026-12-06 预算更新（20→35）：实测隔离跑 3 连稳定 35 次，构成 = lighthouse
+    # 可达性探针 3 发 + 执行探针 2 发 + 主 payload 循环 20 发 + 日志污染探针
+    # （5 路径 × 2 编码变体）10 发——全部为确定性检测腿，空体响应零重试，
+    # 总耗时 0.11s（上限 20s）。旧上限 20 是 log-poisoning 编码变体腿加入前
+    # 的假设；压回 20 会砍掉合法检测腿（同 SQLi 25 先例逻辑）。
+    # 2026-12-11 预算更新（35→45）：必达 RFI/php-wrapper 探针腿（web_file_engines
+    # get_payloads 尾部追加，修 /include 整链路截断盲区）+8 发，实测 43 次。
+    _assert_bounded("/adv/empty", 45)
     _assert_timebound(t0, 20)
 
 
@@ -245,7 +252,11 @@ async def test_lfi_no_fp_on_waf_block_page(adv_base, session):
     t0 = time.monotonic()
     result = await eng.check(f"{adv_base}/adv/waf?file=x", "file", _normal(), "file=x", session)
     assert result is None, f"LFI 引擎在 WAF 拦截页误报: {result}"
-    _assert_bounded("/adv/waf", 12)
+    # 2026-12-06 预算更新（12→25）：族级 bail + WAF 哨兵收敛（bypass 链 15→5、
+    # classic 探测 10→3）落地后实测隔离跑 3 连稳定 25 次（lighthouse 4 发 +
+    # payload 循环 20 发内含被拦 payload 触发的收敛版 bypass 链），0.20s。
+    # 旧上限 12 早于族级 bail 与哨兵联动两代，属"腿没跑全"时代的假设。
+    _assert_bounded("/adv/waf", 25)
     _assert_timebound(t0, 20)
 
 

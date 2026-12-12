@@ -302,6 +302,7 @@ def test_clone_workspace_is_gitignored():
         r = subprocess.run(
             ["git", "check-ignore", "-v", str(probe)],
             cwd=ROOT, capture_output=True, text=True,
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
         assert r.returncode == 0, (
             f"clone_repo 默认落点不再被 gitignore 覆盖：{workspace}\n"

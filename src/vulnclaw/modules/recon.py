@@ -428,6 +428,15 @@ def _fair_truncate(groups, budget):
     return [p for g in groups for p in g if p in selected_set]
 
 
+
+
+def _body_fingerprint(body: str) -> str:
+    """轻量响应体指纹（R137 软 404 折叠用）: 首尾夹中间长度, 避免全量 hash 的内存开销。"""
+    b = (body or "")
+    if len(b) <= 200:
+        return b
+    return b[:100] + "~%d~" % len(b) + b[-100:]
+
 async def probe_wellknown_paths(base_url: str, *, session=None,
                                 deadline_s=None, max_candidates=None,
                                 concurrency=None) -> dict:
@@ -446,6 +455,7 @@ async def probe_wellknown_paths(base_url: str, *, session=None,
     # **No longer `[:cap]` here** — that would cut another slice of the fair distribution order as 'C class bottom'.
     base = str(base_url or "").rstrip("/")
     result = {"candidates": len(candidates), "probed": 0, "hits": 0, "paths": [],
+              "_code200_rows": [],  # (path, body_fingerprint) for soft-404 collapse
               "elapsed_s": 0.0, "reason": "",
               # 2026-10-21: Cancelled or failed candidates must be diagnostic (old implementation silently returns None, nothing is missed in the report)
               "failed": 0, "failed_paths": []}
@@ -501,6 +511,9 @@ async def probe_wellknown_paths(base_url: str, *, session=None,
                 result["probed"] += 1
                 code = resp[0] if isinstance(resp, tuple) else int(resp or 0)
                 if code in WELLKNOWN_REACHABLE_STATUS:
+                    if code == 200:
+                        _body = resp[1] if isinstance(resp, tuple) and len(resp) > 1 else ""
+                        result["_code200_rows"].append((path, _body_fingerprint(_body)))
                     return path
                 # (javax.el.ELException / SSI include error / TypeLoadException …), page
                 # /api/ssi bare GET 500 with complete error ⇒ Previously blocked by this gate along with 'endpoint does not exist'
@@ -541,6 +554,21 @@ async def probe_wellknown_paths(base_url: str, *, session=None,
                     paths.append(_hit)
         except Exception as exc:  # noqa: BLE001 - Failure of guarantee channel must not affect the main result
             logger.debug("A 类清单保底重试失败: %s", exc)
+    # 2026-12-08 (R137 soft-404 collapse): SPA/catch-all 兜底站对任意路径回同一 200 页,
+    # R136 实测 333 候选全命中 -> 假端点池 337 挤占任务额度(SQLi/XSS/LFI 引擎饿死)。
+    # 判定: 同一 body 指纹出现 >=5 次且占 200 命中 >=0.6 => 软 404 兜底页, 路径整体剔除;
+    # 401/403/301/302 是真实信号不折叠。折叠数写入 result['collapsed'] 供上层披露。
+    _c200 = result.get("_code200_rows") or []
+    if len(_c200) >= 3:
+        _fp_count = {}
+        for _p, _fp in _c200:
+            _fp_count[_fp] = _fp_count.get(_fp, 0) + 1
+        _n200 = len(_c200)
+        _soft_fps = {fp for fp, n in _fp_count.items() if n >= 5 and n / max(1, _n200) >= 0.6}
+        if _soft_fps:
+            _soft_paths = {p for p, fp in _c200 if fp in _soft_fps}
+            paths = [p for p in paths if p not in _soft_paths]
+            result["collapsed"] = len(_soft_paths)
     # 2026-10-21: Local paths must be written back to result — phases_recon is read-only result["paths"]/["hits"].
     result["paths"] = paths
     result["hits"] = len(paths)
@@ -3027,17 +3055,17 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
         params: set = set()
         for k in parse_qs(urlparse(url).query):
             params.add(k)
-        for name in _re.findall(r'<input[^>]+name=["\']([^"\']+)["\']', text, _re.I):
+        for name in _re.findall(r'<input[^>]+name=["\']?([^"\' >]+)["\']?', text, _re.I):
             if name:
                 params.add(name)
-        for h in _re.findall(r'href=["\']([^"\']+)["\']', text, _re.I):
+        for h in _re.findall(r'href=["\']?([^"\' >]+)["\']?', text, _re.I):
             if h.startswith('?'):
                 for k in parse_qs(urlparse(h).query):
                     params.add(k)
         results[url] = params
         if depth >= max_depth:
             return
-        for h in _re.findall(r'href=["\']([^"\']+)["\']', text, _re.I):
+        for h in _re.findall(r'href=["\']?([^"\' >]+)["\']?', text, _re.I):
             if not h or h.startswith(('#', 'mailto:', 'javascript:', 'tel:')):
                 continue
             if h.startswith('/'):

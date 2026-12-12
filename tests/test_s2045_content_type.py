@@ -35,6 +35,14 @@ class _Resp:
         return self._p[i]
 
 
+class _Resp3(tuple):
+    """三元组响应 mock：tuple 子类对齐生产契约 async_get -> Tuple[int, str, Dict]。
+    引擎对响应第三元做 isinstance(tuple) 防御，mock 必须真 tuple。"""
+
+    def __new__(cls, status, text, headers=None):
+        return super().__new__(cls, (status, text, headers or {}))
+
+
 @pytest.fixture(autouse=True)
 def _clear_dedup():
     fz._SELF_PROBE_ATTEMPTED.clear()
@@ -114,8 +122,8 @@ async def test_s2045_dedup_second_call(monkeypatch):
     await eng._probe_s2045("http://127.0.0.1:8081/", None, "")
     n_first = len(posts)
     await eng._probe_s2045("http://127.0.0.1:8081/", None, "")
-    # 契约：key=(端点|payload) 全局去重 + 每次调用预算 6。4 端点×2 payload=8 keys，
-    # 首轮吃满 6，第二轮只补剩余 2 个未探 key —— 同一 key 永不重复探测。
+    # 契约：key=(端点|payload) 全局去重 + 每次调用预算 8（2026-12-10：2 header + 6 水印）。
+    # keys = 2 header + 4 端点×2 水印 = 10，首轮吃满 8，第二轮补剩余 2 个 —— 同一 key 永不重复探测。
     total = len(posts)
     keys = [u + "|" + str(h.get("Content-Type")) for u, h in posts]
     assert total == n_first + 2, "第二轮只补预算外剩余 key"
@@ -133,3 +141,37 @@ async def test_s2045_budget_cap(monkeypatch):
     eng = Struts2OGNLEngine()
     await eng._probe_s2045("http://127.0.0.1:8082/", None, "")
     assert len(posts) <= Struts2OGNLEngine._S2045_MAX_REQUESTS, "预算上限"
+
+
+@pytest.mark.asyncio
+async def test_s2045_header_surface_hit(monkeypatch):
+    """2026-12-10 第二观测面：OGNL 写响应头 nonce，静默 200 目标实锤 S2-045。"""
+    posts = []
+
+    def _h(url, headers):
+        ct = (headers or {}).get("Content-Type", "")
+        if "setHeader" in ct:
+            return _Resp3(200, "silent page", {"X-VLC-S2045": "CONFIRMED"})
+        return _Resp3(200, "silent page", {})
+
+    _patch_get(monkeypatch, posts, _h)
+    eng = Struts2OGNLEngine()
+    f = await eng._probe_s2045("http://127.0.0.1:8081/", None, "")
+    assert f is not None, "响应头 nonce 回读应产出 Critical finding"
+    assert str(f.get("severity", "")) == "Critical"
+    assert "响应头" in str(f.get("type", ""))
+
+
+@pytest.mark.asyncio
+async def test_s2045_header_non_local_zero_requests(monkeypatch):
+    """header 观测面同样受本地/私网 opt-in 约束。"""
+    posts = []
+
+    def _bad(url, headers):
+        raise AssertionError("非本地目标不应发任何请求")
+
+    _patch_get(monkeypatch, posts, _bad)
+    eng = Struts2OGNLEngine()
+    f = await eng._probe_s2045("http://example.com/", None, "")
+    assert f is None
+    assert posts == []

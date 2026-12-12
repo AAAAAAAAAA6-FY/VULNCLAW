@@ -208,3 +208,9 @@
 - **natas27 SQL 截断 → natas28**：trim 不对称 + substr(0,64) 截断制造 'PHP-trim 可剥而 MySQL 存了' 的尾巴（56空格+TAB），登录 fake 行后 dumpData 命中真实行。
 - **natas28 CBC POA 攻坚（进行中）**：ct=IV+7 body blocks；952B PKCS 错误页（HTTP 200）为 oracle 判据；直接对 C7 跑 POA 退化为恒真（C7 未动 pad 恒过）→ v2 把 C6 挪到末位（ct_short=d0[0:96]+C6）跑真 oracle，后台 bash-d80a469ef5664922。成功则 C5'=D(C6)^P6_target 注入未逃逸引号（POA forge 绕过 index.php 与 search.php 两层 mysqli_real_escape_string），判别 search.php 是否再转义。
 - 工作树 ~31 文件未 commit（等用户指令）。
+
+### 附4 追记17（2026-12-09 08:45，10h 战役四：natas31 死亡复核 + natas32/33 技术方案定案）
+- **natas31 实弹复核（5 payload 矩阵，2026-12-09）**：filename 管道注入 \|cmd / \|cmd%00 / \|id;#csv / clean.csv\|cmd / \|/bin/cat...%00.csv 全部返回正常 CSV 表格（TBL）且响应无 natas32 密码候选——OTW 现网 CGI.pm 4.x 结构性死亡**再次实锤**（与 plan 236 行 2026-12-02 白盒结论一致）。干净上传基线正常（表格渲染 1,2/3,4 ⇒ param('file') 恒为 File::Temp 路径，filename 已被 CGI.pm 消化）。GET ?file=\|cmd 路径被 upload('file') gate 拦死（无表格渲染）。
+- **natas32 技术方案（lfi_log_poisoning，密码解锁后执行）**：入口 index.pl Perl LFI（param('file') 直传 open）→ ①发现面：lfi 引擎现有 ../ 变体语料应覆盖初步读入；②Poisoning 链：User-Agent 塞 \<?php/Perl payload → 访问后写 access.log → LFI 读 log 得 RCE。扫描器预期检出路径：lfi 引擎读 /var/log/apache2/access.log 变体（语料需补 access.log/error.log 系）+ OOB 通道（本地回环 9081）确认执行流。风险点：官方环境 rate-limit 1.1s/req ⇒ 日志污染链 3-4 请求有界。
+- **natas33 技术方案（deserialization，密码解锁后执行）**：PHP unserialize 对象注入——session 反序列化（PHP session upload progress + 文件名注入序列化串）或直接参数 unserialize 点。扫描器预期检出路径：deserialization 引擎现有 pickle/pickle server 页面文案判据（R147 附4 追记15 第 4 件 Cookie 向量）+ PHP 对象注入判据需补 POP 链试探（ harmless echo 探针优先）。flag=natas34 密码 32 位正则已内置。
+- **解锁链依赖**：natas32 需 natas31 密码（结构性死亡 ⇒ 无官方路径），natas33 需 natas32 密码。当前在 _runtime_cache/natas_passwords.json 重推导链只到 natas27（附4 追记16 实例重置后），natas28 CBC POA 攻坚后台未回填。**结论：natas32/33 依赖 natas28 POA 突破**（唯一非官方入口：POA forge 注入 → natas28 → …→ natas31），密码链归位后 32/33 方案即可实弹。

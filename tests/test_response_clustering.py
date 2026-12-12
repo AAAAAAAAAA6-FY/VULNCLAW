@@ -222,6 +222,7 @@ class TestDeterminism:
             proc = subprocess.run(
                 [sys.executable, "-X", "utf8", "-c", code, CF_409],
                 capture_output=True, text=True, encoding="utf-8", env=env, timeout=60,
+                stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
             )
             assert proc.returncode == 0, f"子进程失败(seed={seed}): {proc.stderr[-500:]}"
             outs.append(proc.stdout.strip())

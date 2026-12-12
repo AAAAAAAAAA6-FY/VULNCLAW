@@ -206,12 +206,11 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     {
         "id": "gen_isolation_in_process_main",
         "target": "tests/test_generated_reports_guard.py",
-        "needle": "    try:\n        proc = subprocess.run(",
+        "needle": "proc = subprocess.Popen(",
         "broken": (
-            "    try:\n"
             '        _negctl_mod = __import__(spec["module"])  # NEGATIVE CONTROL\n'
             "        _negctl_mod.main()\n"
-            "        proc = subprocess.run("
+            "proc = subprocess.Popen("
         ),
         "guard": (
             "tests/test_generated_reports_guard.py::"
@@ -964,7 +963,9 @@ class TestMutationLockHasTeeth:
         with mutation_lock(path=lock_file):
             proc = subprocess.run(
                 [sys.executable, "-X", "utf8", "-c", child],
-                cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                # stdin=DEVNULL：pytest capture 下 std 句柄失效（WinError 6 根因）
+                cwd=str(ROOT), stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=120,
             )
         assert "BLOCKED" in (proc.stdout or ""), (
@@ -1080,6 +1081,7 @@ def run_case(case: dict, timeout: int = 150, lock_timeout: float = LOCK_WAIT_SEC
             proc = subprocess.run(
                 _pytest_cmd(case["guard"]),
                 cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,  # WinError 6 根因绕开
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

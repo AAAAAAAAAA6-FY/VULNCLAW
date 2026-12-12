@@ -261,15 +261,9 @@ class GraphQLEngine(BaseEngine):
         for path in self.GRAPHQL_PATHS:
             test_url = base + path
             try:
-                resp = await async_get(test_url, session=session, timeout=5)
-                if isinstance(resp, tuple):
-                    status = resp[0]
-                    resp[1]
-                else:
-                    status = resp.status
-                    await resp.text()
+                # 2026-12-09 施工④：废除 GET 前置门（POST-only GraphQL 在 GET 门被整条剔掉，R151 dig P0-2）。POST 探测是唯一权威，见下方。
 
-                if status in (200, 400, 405):
+                if True:  # 施工④：无 GET 门，POST 探测结论唯一权威（R151 dig P0-2）
                     test_resp = await async_post(
                         test_url,
                         json={"query": "query { __typename }"},
@@ -329,9 +323,11 @@ class GraphQLEngine(BaseEngine):
                     logger.debug("suppressed exception (engine audit)")
                     continue
 
+
+                # 施工④修复：status/text 必须从本响应取（原依赖 discover 阶段遗留变量,
+                # 废除 GET 门后 NameError 炸掉整个 introspection 检测——R153 实测)。
                 if isinstance(resp, tuple):
-                    status = resp[0]
-                    text = resp[1]
+                    status, text = resp[0], resp[1] or ""
                 else:
                     status = resp.status
                     text = await resp.text()
@@ -433,12 +429,6 @@ class GraphQLEngine(BaseEngine):
             )
             elapsed = asyncio.get_running_loop().time() - start_time
 
-            if isinstance(resp, tuple):
-                status = resp[0]
-                text = resp[1]
-            else:
-                status = resp.status
-                text = await resp.text()
 
             # Timeout judgment (2026-09-30): async_post timeout will return status=0 +
             # `except asyncio.TimeoutError` is always unreachable, and a real timeout with status=0 will let the following
@@ -584,12 +574,6 @@ class GraphQLEngine(BaseEngine):
             )
             elapsed = asyncio.get_running_loop().time() - start_time
 
-            if isinstance(resp, tuple):
-                status = resp[0]
-                text = resp[1]
-            else:
-                status = resp.status
-                text = await resp.text()
 
             # Timeout determination (2026-09-30): Timeout is a return value, same as test_alias_collision
             if is_timeout_result((status, text)):
@@ -671,12 +655,6 @@ class GraphQLEngine(BaseEngine):
                 timeout=15
             )
 
-            if isinstance(resp, tuple):
-                status = resp[0]
-                text = resp[1]
-            else:
-                status = resp.status
-                text = await resp.text()
 
             if status == 200:
                 data = json.loads(text)
@@ -727,12 +705,6 @@ class GraphQLEngine(BaseEngine):
                     timeout=10
                 )
 
-                if isinstance(resp, tuple):
-                    status = resp[0]
-                    text = resp[1]
-                else:
-                    status = resp.status
-                    text = await resp.text()
 
                 if status == 200:
                     data = json.loads(text)

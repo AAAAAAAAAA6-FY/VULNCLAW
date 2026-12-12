@@ -53,7 +53,10 @@ async def test_version_in_url_path_is_detected(patch_get):
     findings = await JsLibraryCveEngine().scan(
         LAB_BASE + "/static/jquery-1.7.1.js", session=None
     )
-    assert len(findings) == 1, findings
+    # 2026-12-07：retire.js 数据面接线后单 URL 命中多条不同 CVE——检测语义改为
+    # 「至少 1 条且 (url, cve) 唯一」；核心回归点（版本只在 URL 路径也命中）保住。
+    assert len(findings) >= 1, findings
+    assert len({(f["url"], f["component_cve"]) for f in findings}) == len(findings), findings
     f = findings[0]
     assert "组件" in f["type"] and "CVE" in f["type"]
     assert "jQuery" in f["type"] and "1.7.1" in f["type"]
@@ -98,7 +101,9 @@ async def test_endpoints_only_js_and_dedup(patch_get):
         LAB_BASE + "/static/jquery-1.7.1.js",
         LAB_BASE + "/static/jquery-1.7.1.js?v=1",
     }
-    assert len(findings) == len(urls)  # 每个 URL 至多 1 条（同组件去重）
+    # 2026-12-07：去重语义 = 每 (URL, CVE) 至多 1 条（retire.js 数据面单 URL 多 CVE）。
+    pairs = {(f["url"], f["component_cve"]) for f in findings}
+    assert len(pairs) == len(findings), findings
 
 
 def test_parse_version_supports_short_and_long_forms():
@@ -118,3 +123,19 @@ def test_severity_never_below_low_and_handles_empty_cve():
         sev = eng._severity_for_cve(cve)
         assert sev in ("Low", "Medium", "High", "Critical"), sev
 
+
+
+
+@pytest.mark.asyncio
+async def test_no_cve_hit_downgrades_to_hardening_not_placeholder(patch_get):
+    """Round113 哑数据守卫：CVE 抽不到时不得再声称命中已知 CVE（占位词）。"""
+    patch_get('jquery-migrate-1.2.0.min.js')
+    findings = await JsLibraryCveEngine().scan(LAB_BASE + '/static/jquery-migrate-1.2.0.min.js', session=None)
+    f = [x for x in findings if str(x.get('component_library', '')).lower() == 'jquery-migrate']
+    assert f, 'jquery-migrate 1.2.0 must be detected via vulnspec no-CVE signature'
+    for x in f:
+        assert x['severity'] == 'Info', x
+        assert x.get('cvss') == 0, x
+        assert '未匹配已知 CVE' in x['type'], x
+        assert x['type'].startswith('前端组件版本泄露'), x
+        assert '命中' not in x['evidence'], x

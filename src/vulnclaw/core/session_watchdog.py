@@ -46,7 +46,15 @@ def _host_of(url: str) -> str:
 
 
 def looks_like_session_expired(status: int, text: str, url: str = "") -> bool:
-    """401/403 或登录页特征齐备 ⇒ 可疑（概率性证据，不是断言）。"""
+    """401/403 或登录页特征齐备 ⇒ 可疑（概率性证据，不是断言）。
+
+    2026-12-09 施工⑦（R151 复盘）：公开登录页（200 + 密码表单）不构成过期证据。
+    根因实证：local_lab 无鉴权目标，/login 是公开页面（200 + name/password 表单
+    2 标记），weak_credential/jwt 等引擎的正常探测把它记成过期证据，阈值 2 达标
+    ⇒ 主扫 130 个任务被「会话过期」整片饿死（xss/sqli 参数级全跳）。语义收紧：
+    200 响应必须有「过期语义」（BOM 重定向 / 过期文案）而非仅登录表单——公开
+    登录页 200 是目标的正常形态，不是会话状态变化。401/403 证据不变。
+    """
     try:
         st = int(status or 0)
     except (TypeError, ValueError):
@@ -60,9 +68,11 @@ def looks_like_session_expired(status: int, text: str, url: str = "") -> bool:
         # 重定向到含 login 的路径 = 中证据（响应体是空壳）
         return any(m in body for m in ("/login", "signin", "auth"))
     if st == 200:
-        # 200 但整页就是登录表单（cookie 过期常见表现）
-        hits = sum(1 for m in _LOGIN_MARKERS if m in body)
-        return hits >= 2
+        # 施工⑦：200 + 登录表单不再单独构成过期证据（公开登录页是正常形态）。
+        # 只有「过期语义」文案才计入（会话过期/登录已过期等）。
+        expiry_markers = ("session expired", "会话过期", "登录已过期",
+                          "please sign in to continue", "please log in to continue")
+        return any(m in body for m in expiry_markers)
     return False
 
 

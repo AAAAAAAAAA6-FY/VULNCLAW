@@ -397,6 +397,7 @@ def test_worker_cli_end_to_end(coord_factory):
         errors="replace",
         timeout=120,
         cwd=str(REPO_ROOT),
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     # runner 真的拿到了 {target} 替换（echo 替身回显）

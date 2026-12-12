@@ -38,6 +38,97 @@ def _crawl_registry(orch) -> set:
     return reg
 
 
+# 2026-12-06 资产测绘增强（goal: 资产测绘增强+扫描器适配 CF）：
+# WAF 预检 + 源站发现前置线。设计（Musk 删减）：不新增引擎（目录发现制会拉 full 注册连锁），
+# 编排层轻量函数——a) 主目标响应头 WAF 指纹 -> brief["waf_detected"] b) 子域头 50 个 A 记录解析
+# c) CF IP 段判定 d) 非 CF IP -> brief["origin_candidates"]（直连源站候选，供引擎 --resolve 直打）。
+# fail-soft：任何异常不影响主侦察流程。
+_CF_IP_NETS = (
+    "104.16.0.0/13", "172.64.0.0/13", "162.159.0.0/16",
+    "188.114.96.0/20", "198.41.128.0/17", "141.101.64.0/18",
+)
+
+_WAF_HEADER_FINGERPRINTS = {
+    "cloudflare": ("cf-ray", "__cf_bm", "cf-cache-status", "cf_clearance"),
+    "aws_waf": ("x-amzn-requestid",),
+    "sucuri": ("x-sucuri-id",),
+    "imperva": ("x-iinfo",),
+    "akamai": ("x-akamai-transformed",),
+    "varnish": ("x-varnish",),
+}
+
+
+def _ip_in_nets(ip, nets) -> bool:
+    try:
+        import ipaddress
+        _a = ipaddress.ip_address(ip)
+        return any(_a in ipaddress.ip_network(_n) for _n in nets)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _waf_origin_discovery(self, brief: dict) -> None:
+    """WAF 预检 + 源站发现（2026-12-06 goal）。主目标头指纹 -> 子域 DNS 分类 -> 直连候选。
+    产物写 brief：waf_detected / origin_candidates。fail-soft 不影响主流程。
+    """
+    try:
+        # --- a) 主目标 WAF 头指纹（复用 _recon 已缓存响应，不二次请求）---
+        _cache = getattr(self, "_normal_response_cache", None)
+        _entry = _cache.get(self.target) if isinstance(_cache, dict) else None
+        _headers = _entry[2] if isinstance(_entry, tuple) and len(_entry) >= 3 else None
+        _waf_name = ""
+        if isinstance(_headers, dict):
+            _lk = {str(_k).lower(): str(_v) for _k, _v in _headers.items()}
+            for _n, _keys in _WAF_HEADER_FINGERPRINTS.items():
+                if any(_k in _lk for _k in _keys):
+                    _waf_name = _n
+                    break
+            if not _waf_name and "cloudflare" in str(_lk.get("server", "")).lower():
+                _waf_name = "cloudflare"
+        if _waf_name:
+            brief["waf_detected"] = _waf_name
+            logger.info("   [WAF 预检] 检测到 %s——payload 大概率被边缘拦截；预算偏向直连资产/低噪探测", _waf_name)
+        else:
+            brief["waf_detected"] = ""
+
+        # --- b/c) 子域 DNS 解析 + CF IP 段分类 ---
+        _subs = [str(_s) for _s in (brief.get("subdomains") or [])][:50]
+        if not _subs:
+            return
+        import dns.resolver  # 局部导入对齐 recon.py:1228 模式
+        _resolver = dns.resolver.Resolver()
+        _resolver.timeout = 4
+        _resolver.lifetime = 6
+        _origin = []
+        _cf_count = 0
+        for _sub in _subs:
+            _host = _sub.strip().split("//")[-1].split("/")[0].split(":")[0]
+            if not _host:
+                continue
+            try:
+                _answers = _resolver.resolve(_host, "A")
+                _ips = [str(_r) for _r in _answers][:3]
+            except Exception:  # noqa: BLE001 - NXDOMAIN/NoAnswer/Timeout 吞
+                continue
+            if not _ips:
+                continue
+            if all(_ip_in_nets(_ip, _CF_IP_NETS) for _ip in _ips):
+                _cf_count += 1
+                continue
+            # d) 非 CF IP -> 直连候选（HTTP 快速验证 4s，一次）
+            _ok = False
+            try:
+                _resp = await async_get("https://" + _host, session=None, timeout=4, no_retry=True)
+                _ok = bool(_resp and _resp[0] > 0)
+            except Exception:  # noqa: BLE001
+                _ok = False
+            _origin.append({"host": _host, "ips": _ips, "http_alive": _ok})
+        brief["origin_candidates"] = cap(_origin, 20)
+        _alive_n = sum(1 for _o in _origin if _o.get("http_alive"))
+        logger.info("   [源站发现] 子域 %d 个走 CF / %d 个直连候选（HTTP 存活 %d 个）", _cf_count, len(_origin), _alive_n)
+    except Exception as _woe:  # noqa: BLE001 - fail-soft：资产增强不中断主侦察
+        logger.debug("[WAF 预检/源站发现] 跳过: %s", _woe)
+
 def backfill_param_mining(brief: dict, pool_path: str | None = None) -> None:
     """SP15.2 合流桥接（A 侧）：B 侧 D3.5 挖掘结果从池文件回灌 brief["param_mining"]。
 
@@ -746,6 +837,22 @@ def _deep_recon_plan(budget_s: float) -> dict:
     }
 
 
+def _deep_recon_scheme_gate(target: str) -> dict:
+    """scheme 门：非 http(s) 目标（redis:// 等）裁掉 HTTP 型深度侦察步骤（纯函数，可单测）。
+
+    背景（2026-12-11 R10.10）：redis:// 目标无 HTTP 攻击面，深度侦察的 nuclei/js/
+    ffuf/ports 对它全部空转——实测 vulhub-redis e2e FFUF 烧 435s 零结果、同源爬虫
+    3 次重试全失败。子域枚举对 IP 目标已有早退；alive 的 liveness 探测对 redis 也
+    无意义但轻量（0.15 切片），保留不裁（行为面最小）。
+
+    Returns: {"nuclei": bool, "ffuf": bool, "js": bool, "ports": bool,
+              "http_like": bool} —— http_like=True 表示 http(s) 目标，全部放行。
+    """
+    t = str(target or "").lower().strip()
+    http_like = t.startswith("http://") or t.startswith("https://") or (":" not in t)
+    return {"nuclei": http_like, "ffuf": http_like, "js": http_like,
+            "ports": http_like, "http_like": http_like}
+
 async def _deep_recon_internal(self, brief: dict, domain: str):
     subs = []
     alive = []
@@ -826,6 +933,18 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         # 用 noop 占位而不是删元素：下游按下标读结果（group1_results[0] 是 subdomains），
         # 位置必须稳定。
         _plan = _deep_recon_plan(float(getattr(self, "_deep_recon_budget_s", 0.0) or 0.0))
+        # 2026-12-11 R10.10: scheme gate -- non-http(s) targets (redis:// etc.)
+        # get their HTTP-shaped deep recon steps no-op'd (measured: FFUF burned
+        # 435s on vulhub-redis with zero results; same-origin crawler 3x failed).
+        _scheme_flags = _deep_recon_scheme_gate(str(getattr(self, "target", "") or ""))
+        if not _scheme_flags["http_like"]:
+            for _sn in ("nuclei", "ffuf", "js", "ports"):
+                if _plan.get(_sn, True):
+                    _plan[_sn] = False
+                    _record_recon_gap(brief, _sn,
+                                      "scheme 门：非 http(s) 目标跳过 HTTP 型侦察步骤（实测空转）")
+            logger.warning(
+                "      ⏭️ [SchemeGate] 非 http(s) 目标裁掉深度侦察 HTTP 步骤: nuclei/ffuf/js/ports（alive 保留）")
         _skipped = [n for n in ("subdomains", "nuclei", "ffuf") if not _plan.get(n, True)]
         if _skipped:
             logger.warning(
@@ -897,6 +1016,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         if brief.get("alive_assets_measured") is None:
             brief["alive_assets_measured"] = True
         logger.info(f"         ✅发现 {len(alive)} 个存活资产，耗时 {time.time() - alive_start:.2f}s")
+        await _waf_origin_discovery(self, brief)
         for index, result in enumerate(group1_results[1:], start=3):
             if isinstance(result, Exception):
                 logger.warning(f"      ⚠️ 步骤 {index} 异常（不影响主流程）: {result}")
@@ -1639,14 +1759,50 @@ def _is_likely_id(self, value: str) -> bool:
     if re.match(r'^[0-9a-f]{32,64}$', value, re.IGNORECASE):
         return True
     return False
+_SERVER_TOKEN_MAP = {
+    "nginx": "Nginx", "apache": "Apache", "iis": "IIS", "caddy": "Caddy",
+    "litespeed": "LiteSpeed", "tomcat": "Tomcat", "jetty": "Jetty",
+    "gunicorn": "Gunicorn", "uwsgi": "uWSGI", "basehttp": "Python",
+    "http.server": "Python", "simplehttp": "Python", "kestrel": "Kestrel",
+    "openresty": "OpenResty", "envoy": "Envoy", "haproxy": "HAProxy",
+    "lighttpd": "Lighttpd", "traefik": "Traefik", "wildfly": "WildFly",
+    "weblogic": "WebLogic", "websphere": "WebSphere", "express": "Node.js",
+    "next.js": "Node.js", "node": "Node.js", "php": "PHP", "asp.net": "ASP.NET",
+}
+
+@staticmethod
+def _normalize_tech_token(raw: str) -> str:
+    """Server/X-Powered-By 原文 → 规范技术名（Round32）。
+
+    版本号剥离后按 token 逐段匹配已知服务器/框架名；命中返回规范名，
+    全部未命中返回 ""（原文噪音不入 tech_stack——bandit 键宁空勿脏）。
+    例：'BaseHTTP/0.6 Python/3.14.6'→'Python'；'nginx/1.24.0'→'Nginx'；
+    'PHP/8.2.12'→'PHP'；'SomeUnknown/9.9'→''。
+    """
+    import re as _re
+    low = str(raw or "").lower()
+    # 剥掉版本号尾巴，按非字母数字切段
+    tokens = [t for t in _re.split(r"[^a-z0-9.+]+", low) if t]
+    for tok in tokens:
+        if tok in _SERVER_TOKEN_MAP:
+            return _SERVER_TOKEN_MAP[tok]
+    # 整串兜底（带点的键如 http.server / next.js / asp.net）
+    if low in _SERVER_TOKEN_MAP:
+        return _SERVER_TOKEN_MAP[low]
+    return ""
 def _detect_tech(self, headers: dict, text: str) -> list[str]:
     techs = []
-    server = headers.get("Server", "")
-    if server:
-        techs.append(server)
-    x_powered = headers.get("X-Powered-By", "")
-    if x_powered:
-        techs.append(x_powered)
+    # Round32：Server/X-Powered-By 原文不再直塞 tech_stack——bandit v2 键的
+    # tech 段拿原文做全等匹配，跨目标/版本永不复用=经验永不回流（实测
+    # tech='basehttp/0.6 python/3.14.6' 52 键 190 fails 零复用）。先过规范化：
+    # 已知服务器名→规范名，认不出的原文丢弃（bandit 键宁空勿脏）。
+    for _hk in ("Server", "X-Powered-By"):
+        _raw = str(headers.get(_hk, "") or "").strip()
+        if not _raw:
+            continue
+        _norm = _normalize_tech_token(_raw)
+        if _norm:
+            techs.append(_norm)
     patterns = {
         "wordpress": "WordPress", "laravel": "Laravel", "django": "Django",
         "react": "React", "vue": "Vue", "angular": "Angular",

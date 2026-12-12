@@ -13,9 +13,11 @@ JSON_RPT = ROOT / "docs" / "reports" / "capability_audit.json"
 MD_RPT = ROOT / "docs" / "reports" / "capability_audit.md"
 
 # 与 tests/test_engine_priority_registration.py 的 _EXPLICIT_NON_STANDARD 对齐
+# 2026-12-11 R10.10：schema_fuzz 移出豁免清单（R10 已登记 PRIORITY_P1 +
+# FAST_COVERAGE，不再 unlisted）。
 EXPECTED_UNLISTED = {
     "authz_idor", "graphql_introspection", "iac_misconfig",
-    "mobile_static", "re_static", "schema_fuzz", "symbolic_logic",
+    "mobile_static", "re_static", "symbolic_logic",
 }
 
 
@@ -23,6 +25,7 @@ def test_audit_script_runs_and_regenerates_reports(tmp_path):
     r = subprocess.run(
         [sys.executable, str(SCRIPT)],
         capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120, cwd=str(ROOT),
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert r.returncode == 0, r.stderr[-500:]
     assert "AUDIT_OK" in r.stdout

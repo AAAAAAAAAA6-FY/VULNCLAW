@@ -170,6 +170,24 @@ def deterministic_dedupe(findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str,
                         for i in items
                     ],
                 })
+    # 2026-12-12 (R11): 同簇路径变体折叠 —— struts2 复扫实证：47 条 CRLF-Cookie Critical
+    # 全部 param=id / method 同 / type 同 / 仅 path 不同（/session /deployment /profile …），
+    # 指纹含完整 path ⇒ 永不合并。同一根因打全站路径是「一个漏洞 + 一份受影响面」，
+    # 不是 40+ 个独立漏洞。折叠判据（宁缺勿滥，只动最确定的全站洪水形态）：
+    #   host + type + method + param 全同，仅 path 不同，且变体数 >= threshold。
+    fold_threshold = _fold_threshold()
+    if fold_threshold >= 2:
+        _kept2, _folded = _fold_path_variants(kept, fold_threshold)
+        kept = _kept2
+        for _grp in _folded:
+            ambiguous.append({
+                "location": _grp["location"],
+                "type": _grp["type"],
+                "count": _grp["count"],
+                "candidates": _grp["candidates"],
+                "folded_paths": _grp["folded_paths"],
+                "fold_reason": "path_variant_cluster",
+            })
     return kept, ambiguous
 
 
@@ -194,4 +212,97 @@ def merge_llm_verdict(kept: List[Dict[str, Any]], ambiguous: List[Dict[str, Any]
     return out
 
 
-__all__ = ["findings_fingerprint", "deterministic_dedupe", "merge_llm_verdict"]
+def _fold_threshold() -> int:
+    """折叠阈值（settings 读取；异常兜底为默认 5，永不影响主流程）。"""
+    try:
+        from vulnclaw.core.settings import settings as _settings
+        if not bool(_settings.dedupe_fold_path_variants):
+            return 0
+        return int(_settings.dedupe_fold_path_min_variants or 5)
+    except Exception:  # noqa: BLE001 - 配置读取失败按默认开（该开关只影响合并口径）
+        return 5
+
+
+def _fold_path_variants(
+    kept: List[Dict[str, Any]], min_variants: int
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """同簇路径变体折叠（2026-12-12 R11，struts2 复扫 47 条 CRLF 洪水实证）。
+
+    判据（宁缺勿滥）：host + type + method + param 全同、仅 path 不同，
+    且该簇变体数 >= min_variants —— 同一根因打全站路径是「一个漏洞 + 一份受影响面」。
+    折叠产物：保留强度最高（verified/实锤优先已由 _strength 保证）的一条作为代表，
+    代表条目挂 variant_paths（有序去重路径清单）与 folded_count；整簇进入 ambiguous
+    （fold_reason=path_variant_cluster）供报告层与人工复核备查。
+    """
+    clusters: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+    for f in kept:
+        try:
+            purl = urlparse(str(f.get("url") or ""))
+        except Exception:  # noqa: BLE001
+            continue
+        if not purl.scheme:
+            continue
+        host = purl.netloc.lower()
+        vtype = _norm_text(f.get("type"))
+        method = _norm_text(f.get("method")).lower() or "get"
+        param = _norm_param(f.get("parameter"))
+        clusters.setdefault((host, vtype, method, param), []).append(f)
+
+    folded_groups: List[Dict[str, Any]] = []
+    rep_for_key: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+    for (host, vtype, method, param), items in clusters.items():
+        paths = {str(i.get("url") or "") for i in items}
+        if len(items) < max(2, min_variants) or len(paths) < 2:
+            continue
+        # 代表选择：实锤（verified=True）优先，其次 (severity, verdict, confidence) 强度，同强度先到
+        def _rep_key(i: Dict[str, Any]) -> Tuple[int, int, int, float]:
+            verified = 1 if i.get("verified") else 0
+            sev, ver, conf = _strength(i)
+            return (verified, sev, ver, conf)
+        rep = items[0]
+        best = _rep_key(rep)
+        for i in items[1:]:
+            k = _rep_key(i)
+            if k > best:
+                best = k
+                rep = i
+        rep_key = id(rep)
+        rep_for_key[(host, vtype, method, param)] = rep
+        variant_paths = sorted({
+            urlparse(str(i.get("url") or "")).path.rstrip("/")
+            for i in items
+            if urlparse(str(i.get("url") or "")).path
+        })
+        rep.setdefault("variant_paths", variant_paths)
+        rep.setdefault("folded_count", len(items))
+        folded_groups.append({
+            "location": host,
+            "type": vtype,
+            "count": len(items),
+            "folded_paths": variant_paths,
+            "candidates": [
+                {"id": i.get("finding_id") or i.get("url"), "url": i.get("url"),
+                 "method": i.get("method"), "parameter": i.get("parameter"),
+                 "type": i.get("type"), "severity": i.get("severity"),
+                 "verdict": i.get("verdict"),
+                 "verified": i.get("verified")}
+                for i in items
+            ],
+        })
+    if not folded_groups:
+        return kept, []
+    # 保留代表（最强一条，挂 variant_paths/folded_count），剔除其余变体
+    drop_ids = set()
+    for (host, vtype, method, param), items in clusters.items():
+        if (host, vtype, method, param) not in rep_for_key:
+            continue
+        rep = rep_for_key[(host, vtype, method, param)]
+        for i in items:
+            if i is not rep:
+                drop_ids.add(id(i))
+    out = [f for f in kept if id(f) not in drop_ids]
+    return out, folded_groups
+
+
+__all__ = ["findings_fingerprint", "deterministic_dedupe", "merge_llm_verdict",
+           "_fold_threshold", "_fold_path_variants"]

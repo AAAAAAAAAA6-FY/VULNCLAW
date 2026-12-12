@@ -355,6 +355,7 @@ class TestCliSmoke:
             [sys.executable, "-X", "utf8", str(SCRIPT), "--ledger", str(ledger)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=120, cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
         assert proc.returncode == 0, proc.stderr[-2000:]
         assert "RECORDS=1" in proc.stdout
@@ -368,6 +369,7 @@ class TestCliSmoke:
              "--md", "--out", str(out)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=120, cwd=str(ROOT),
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
         assert proc.returncode == 0, proc.stderr[-2000:]
         assert out.exists()

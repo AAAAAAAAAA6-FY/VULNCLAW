@@ -1248,6 +1248,25 @@ class BaseEngine(ABC):
         self._waf_bypass_cache[waf_type] = payloads
         return payloads
 
+    @staticmethod
+    def _sentinel_trim(url: str, items: list, cap_degraded: int):
+        """Round5：WAF 哨兵联动——host 已 degraded ⇒ 收敛本函数试探请求量。
+
+        硬拦截目标上 bypass 链每条 payload 都换来一发拦截响应，预算换不来信息；
+        哨兵降级态下把试探列表砍到 cap_degraded 条（恢复态/ok 态不裁）。
+        返回 (items, degraded: bool)。
+        """
+        try:
+            from urllib.parse import urlparse as _up
+            _h = (_up(str(url or '')).hostname or '').lower()
+            from vulnclaw.core.waf_sentinel import host_status
+            st = host_status(_h)
+            if st.get('state') == 'degraded':
+                logger.info(f"🛡️ [WAF哨兵] host {_h} 降级态：绕过链收敛到 {cap_degraded} 条")
+                return items[:cap_degraded], True
+        except Exception:  # noqa: BLE001
+            pass
+        return items, False
     async def try_waf_bypass(
         self,
         url: str,
@@ -1307,8 +1326,8 @@ class BaseEngine(ABC):
             settings.waf_bypass_max_seconds or 15)
         self._waf_bypass_budget = {"left": budget_left, "deadline": deadline}
         # 2026-11-16: dedicated mutation-stage pool (Q4: static stages starved the local mutation loop).
-        _mut_left = int(getattr(settings, "mutation_stage_budget_requests", 0) or 0)
-        _mut_deadline = time.monotonic() + float(getattr(settings, "mutation_stage_budget_window_s", 30.0) or 30.0)
+        _mut_left = int(settings.mutation_stage_budget_requests or 0)  # 显式属性（getattr 兜底守卫）
+        _mut_deadline = time.monotonic() + float(settings.mutation_stage_budget_window_s or 30.0)  # 显式属性（getattr 兜底守卫）
         self._mutation_stage_budget = {"left": _mut_left, "deadline": _mut_deadline} if _mut_left > 0 else None
 
         def _exhausted() -> bool:
@@ -1348,6 +1367,8 @@ class BaseEngine(ABC):
             "1' OR '1'='1#",
         ]
         
+        # Round5：哨兵降级 ⇒ classic 探测列表收敛（每条都是一发拦截请求）
+        classic_payloads, _deg1 = self._sentinel_trim(url, classic_payloads, 3)
         waf_blocked = False
         _no_resp = 0
         for classic_payload in classic_payloads:
@@ -1383,6 +1404,9 @@ class BaseEngine(ABC):
         bypass_payloads = self._waf_bypass_tool.get_all_bypasses(original_payload, waf_type)
         bypass_payloads = [p for p in bypass_payloads if p != original_payload][:10]
         bypass_payloads.extend(self.get_waf_bypass_payloads(waf_type))
+
+        # Round5：哨兵降级 ⇒ bypass 链收敛（15 条 → 5 条）
+        bypass_payloads, _deg2 = self._sentinel_trim(url, bypass_payloads, 5)
 
         timeout = settings.timeout
 

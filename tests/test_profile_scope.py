@@ -58,7 +58,10 @@ class TestNarrowedProfileIsDisclosed:
         # 2026-12-06 第三批：74 → 78（轻量 info/复合注入补全 +4，见
         # FAST_EXPANSION_2026_12 第三批条目）；同为有意扩集 ⇒ 同步快照值。
         # 2026-12-06 第四批：78 → 80（用户放行 opt-in 引擎 ad_enum/phishing_domain +2）。
-        ("oob", 4), ("low-noise", 8), ("api", 12), ("fast", 80),
+        # 2026-12-11 R10.10：80 → 84（redis_unauth + Session-A 三引擎
+        # schema_fuzz/stored_param_chain/second_order_injection 进 FAST_COVERAGE，
+        # 有意扩集 ⇒ 同步快照值）。
+        ("oob", 4), ("low-noise", 8), ("api", 12), ("fast", 84),
     ])
     def test_selected_count_matches_profile(self, profile, expected_sel):
         led = _led(profile)

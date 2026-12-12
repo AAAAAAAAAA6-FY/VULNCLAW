@@ -43,7 +43,7 @@ STATUS_PARAMS = ["status", "state", "order_status", "payment_status", "is_paid",
 ORDER_PARAMS = ["order_id", "orderid", "order", "invoice", "invoice_id", "payment_id", "transaction_id", "ref_id"]
 
 
-COUPON_PARAMS = ["coupon", "voucher", "promo", "promo_code", "discount_code", "gift_card", "redeem_code"]
+COUPON_PARAMS = ["coupon", "voucher", "promo", "promo_code", "discount_code", "gift_card", "redeem_code", "code"]
 
 
 BATCH_PARAMS = ["ids", "items", "selected", "checked", "batch", "bulk", "multiple", "all", "list"]
@@ -358,6 +358,22 @@ class BusinessLogicEngine(BaseEngine):
             try:
                 resp = await async_get(attack_url, session=session, timeout=timeout)
                 status, text = self._parse_response(resp)
+                if status == 200 and text.strip().startswith('{'):
+                    try:
+                        _obj2 = json.loads(text)
+                        if isinstance(_obj2, dict) and any(
+                            str(v).strip() == payload for v in _obj2.values() if isinstance(v, (int, float))
+                        ):
+                            return {
+                                'url': url, 'parameter': param, 'payload': payload,
+                                'type': f'业务逻辑-支付金额篡改-JSON回显({desc})',
+                                'severity': 'Critical', 'engine_confidence': '高',
+                                'confidence': 'high',
+                                'evidence': f'金额参数 {param} 篡改为 {payload}（{desc}），响应 JSON 原样回显该值 ⇒ 服务端直接采信客户端金额，未重算',
+                                'method': 'amount_tamper_json_echo',
+                            }
+                    except Exception:  # noqa: BLE001 - 非 JSON 响应走旧通道
+                        pass
                 if status == 200 and len(text) > 100:
                     amount_keywords = ['total', 'price', 'amount', 'balance', '$', '¥', '€']
                     if any(kw in text.lower() for kw in amount_keywords):
@@ -586,6 +602,22 @@ class BusinessLogicEngine(BaseEngine):
             try:
                 resp = await async_get(attack_url, session=session, timeout=timeout)
                 status, text = self._parse_response(resp)
+                if status == 200 and text.strip().startswith('{'):
+                    try:
+                        _obj2 = json.loads(text)
+                        if isinstance(_obj2, dict) and any(
+                            str(v).strip() == payload for v in _obj2.values() if isinstance(v, (int, float))
+                        ):
+                            return {
+                                'url': url, 'parameter': param, 'payload': payload,
+                                'type': f'业务逻辑-数量溢出-JSON回显({desc})',
+                                'severity': 'High', 'engine_confidence': '高',
+                                'confidence': 'high',
+                                'evidence': f'数量参数 {param} 篡改为 {payload}（{desc}），响应 JSON 原样回显该值 ⇒ 服务端采信客户端数量',
+                                'method': 'qty_overflow_json_echo',
+                            }
+                    except Exception:  # noqa: BLE001 - 非 JSON 响应走旧通道
+                        pass
                 if status == 200 and len(text) > 100:
                     if "error" not in text.lower():
                         return {

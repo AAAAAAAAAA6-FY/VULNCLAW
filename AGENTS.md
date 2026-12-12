@@ -55,7 +55,7 @@ CLI 形如 `vulnclaw scan -t <url> --profile fast --no-proxy`。
 * 运行时目录 `\\\_runtime\\\_cache/`；日志 `LOG\\\_DIR` 指向项目根（`core/logger.py`）。
 * 本机已知外部限制（不是代码问题）：
 
-  * 虚拟化未启用 → **Docker / Vulhub 靶场不可用**（代码会如实报告沙箱降级）；
+  * Docker / Vulhub 靶场**可用**（2026-12-10 实证：daemon 29.9.3 + WSL2 + 6 容器全通）；Docker daemon **默认不自启**，用前先 `Start-Process 'Docker Desktop.exe'` 拉起并轮询 `docker info`（零弹窗做法见 MEMORY.md 2026-11-29 节）；
   * `web.archive.org` 不可达 → waybackurls / waybackrobots 拿不到数据（已显式标记 SKIPPED）；
 gau 已默认改用 `commoncrawl,otx,urlscan`；
   * semgrep 在 Python 3.14 无 wheel；codeql 无 release 资产；

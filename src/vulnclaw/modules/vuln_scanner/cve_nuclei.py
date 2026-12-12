@@ -292,6 +292,7 @@ async def run_nuclei_community_line(
     timeout: int = 300,
     budget: int = 0,
     min_templates: int = 300,
+    deadline_ts: float = 0.0,  # 全局墙钟截止(time.time() 口径;0=不限,保持旧行为)
 ) -> list:
     """C 方案社区线核心：模板健康检查 + 主域根 + 端点预算扫描。
 
@@ -406,6 +407,17 @@ async def run_nuclei_community_line(
     _batch_on = bool(settings.nuclei_batch_targets) and len(targets) > 1
     if _batch_on:
         _bto = max(int(timeout), min(int(timeout) * 2, int(settings.nuclei_run_timeout or 600)))
+        # R102 预算服从:批量 -l 是单次长调用,240s 原样发会把硬墙钟后的报告渲染段吞光
+        # （Round101 实证:8 目标 240s → 370s 硬墙钟强收,五件套未产）。
+        # deadline_ts>0 时收敛到「剩余-60s 报告预留」,下限 30s;剩余不足 90s 直接跳过批量线。
+        if deadline_ts and deadline_ts > 0:
+            import time as _t_mod
+            _left = deadline_ts - _t_mod.time()
+            if _left < 90.0:
+                logger.info(f"🧬 [Nuclei社区线] 批量线跳过:墙钟剩余 {_left:.0f}s < 90s 预留底线")
+                return out
+            _bto = min(_bto, max(30, int(_left) - 60))
+            logger.info(f"🧬 [Nuclei社区线] 批量 timeout 预算收敛: 墙钟剩余 {_left:.0f}s → timeout={_bto}s")
         logger.info(
             f"🧬 [Nuclei社区线] 批量模式: {len(targets)} 个目标 → 单次 -l 调用(timeout={_bto}s)"
         )

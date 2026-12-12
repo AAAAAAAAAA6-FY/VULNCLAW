@@ -272,7 +272,7 @@ def test_metamorphic_driver_subprocess_is_offline_and_reports_exit_code():
         pytest.skip("未新增可选驱动；本文件可由 pytest 离线重跑")
     env = dict(__import__("os").environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run([sys.executable, str(driver)], capture_output=True, text=True, env=env, timeout=60)
+    proc = subprocess.run([sys.executable, str(driver)], capture_output=True, text=True, env=env, timeout=60, stdin=subprocess.DEVNULL)  # WinError 6
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 

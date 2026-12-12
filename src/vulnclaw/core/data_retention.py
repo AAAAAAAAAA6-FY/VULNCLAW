@@ -135,6 +135,7 @@ _ROLLED_TARGETS = (
     "metrics/all.jsonl",
     "http_archive/all.jsonl",
     "logs/all.log",
+    "logs/suppressed_exceptions.jsonl",
 )
 
 

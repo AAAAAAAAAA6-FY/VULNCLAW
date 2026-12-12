@@ -1727,12 +1727,16 @@ def note_target_fail(url: str) -> None:
     # Findings dropped from 43 to 4. This is a feedback loop: throttling causes request failure, which triggers circuit breaking
     # Circuit breaking amplifies failure. Local testbed lacks the 'target down' semantics, only creating false negatives for it
     if _is_loopback_host(host):
+        # 2026-12-12 R12-③：熔断豁免 ≠ 观测豁免 —— loopback 失联照常登记，
+        # 心跳层据此提前告警（容器死亡实证场景）。
+        note_transport_observation(url, False)
         return
     now = time.time()
     st = _TARGET_FAIL.setdefault(host, {"fails": 0.0, "until": 0.0})
     if now < float(st.get("until", 0.0)):
         return
     st["fails"] = float(st.get("fails", 0.0)) + 1.0
+    note_transport_observation(url, False)
     threshold = float(settings.http_breaker_fail_threshold or 25)
     if st["fails"] >= threshold:
         cooldown = float(settings.http_breaker_cooldown_s or 60)
@@ -1748,6 +1752,106 @@ def note_target_success(url: str) -> None:
     host = _target_host(url)
     if host and host in _TARGET_FAIL:
         _TARGET_FAIL[host]["fails"] = 0.0
+    note_transport_observation(url, True)
+
+
+def transport_health_snapshot() -> Dict[str, Dict[str, float]]:
+    """传输层失联快照（2026-12-12 R12-③，loopback 也覆盖）。
+
+    返回 {host: {streak, since, last, tier}}；tier: 0=正常, 1=warning
+    (streak>=_TRANSPORT_FAIL_WARN), 2=critical(>=_TRANSPORT_FAIL_CRITICAL)。
+    永不抛错。与熔断快照（target_health_snapshot）互补，不合并——熔断豁免
+    目标在这里仍可见。
+    """
+    try:
+        out: Dict[str, Dict[str, float]] = {}
+        for host, st in list(_TRANSPORT_FAILS.items()):
+            try:
+                _streak = float(st.get("streak", 0.0))
+                if _streak <= 0.0:
+                    continue
+                _tier = 0.0
+                if _streak >= float(_TRANSPORT_FAIL_CRITICAL):
+                    _tier = 2.0
+                elif _streak >= float(_TRANSPORT_FAIL_WARN):
+                    _tier = 1.0
+                out[host] = {
+                    "streak": _streak,
+                    "since": float(st.get("since", 0.0)),
+                    "last": float(st.get("last", 0.0)),
+                    "tier": _tier,
+                }
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+    except Exception:  # noqa: BLE001 - 快照永不抛错
+        return {}
+
+
+def target_health_snapshot() -> Dict[str, Dict[str, float]]:
+    """目标健康快照（2026-12-12 R11，失联主动告警数据源）。
+
+    背景（struts2/solr 复扫实证）：容器死亡时扫描器只会逐请求 15s×4 空等，日志只有零散
+    [REQUEST-FAILED]/[失败熔断]，没有一行「目标失联」汇总判据 —— 外部要靠 netstat+docker
+    手工破案。本快照把熔断器内部状态暴露为只读视图：fails=连续失败计数、until=熔断
+    冷却截止（epoch 秒，0=未熔断）、in_cooldown=是否处于冷却。供心跳消费输出告警。
+    """
+    try:
+        now = time.time()
+        out: Dict[str, Dict[str, float]] = {}
+        for host, st in list(_TARGET_FAIL.items()):
+            try:
+                out[host] = {
+                    "fails": float(st.get("fails", 0.0)),
+                    "until": float(st.get("until", 0.0)),
+                    "in_cooldown": 1.0 if now < float(st.get("until", 0.0)) else 0.0,
+                }
+            except Exception:  # noqa: BLE001 - 单条损坏不影响整表
+                continue
+        return out
+    except Exception:  # noqa: BLE001 - 快照永不抛错
+        return {}
+
+
+# 2026-12-12 R12-③ 目标失联快速检测：传输层逐 host 失败连击登记。
+# 背景：`_TARGET_FAIL`（熔断器）对 loopback 豁免（2026-10-17，本机靶场语义），
+# 而 12-12 spring/solr 容器死亡事故的目标恰是 127.0.0.1 —— 熔断+心跳冷却告警
+# 对这批目标结构性失明，失联要等外部 netstat 手工破案。本登记**与熔断解耦**：
+# 只观测不计闸，loopback 也记；心跳消费 warning 档提前到「连击达阈值但未熔断」。
+_TRANSPORT_FAILS: Dict[str, Dict[str, float]] = {}
+_TRANSPORT_FAILS_MAX = 64
+_TRANSPORT_FAIL_WARN = 8
+_TRANSPORT_FAIL_CRITICAL = 20
+
+
+def note_transport_observation(url: str, ok: bool) -> None:
+    """传输层观测登记（成功/失败二值，与熔断完全解耦；永不抛错）。
+
+    loopback 目标同样登记 —— 容器死亡对 127.0.0.1 靶场就是真实失联，
+    这正是熔断豁免留下的观测盲区。容量 FIFO 限幅防长扫膨胀。
+    """
+    try:
+        host = _target_host(url)
+        if not host:
+            return
+        if ok:
+            st = _TRANSPORT_FAILS.get(host)
+            if st is not None:
+                st["streak"] = 0.0
+            return
+        now = time.time()
+        st = _TRANSPORT_FAILS.get(host)
+        if st is None:
+            if len(_TRANSPORT_FAILS) >= _TRANSPORT_FAILS_MAX:
+                _oldest = next(iter(_TRANSPORT_FAILS))
+                _TRANSPORT_FAILS.pop(_oldest, None)
+            st = {"streak": 0.0, "since": now}
+            _TRANSPORT_FAILS[host] = st
+        st["streak"] = float(st.get("streak", 0.0)) + 1.0
+        st["last"] = now
+        st["since"] = float(st.get("since") or now)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ------------------------------------------------------------
@@ -2257,7 +2361,7 @@ def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
     out = {"logs_merged": 0, "metrics_merged": 0, "archives_merged": 0,
            "decisions_merged": 0, "dead_letters_merged": 0, "baseline_merged": 0,
            "ir_merged": 0, "persistence_merged": 0, "cookies_merged": 0,
-           "poc_merged": 0, "reports_merged": 0, "misc_merged": 0,
+           "poc_merged": 0, "reports_merged": 0, "misc_merged": 0, "tmp_merged": 0,
            "cache_deleted": 0, "empty_deleted": 0}
     base = _runtime_cache_dir()
     if not os.path.isdir(base):
@@ -2701,6 +2805,39 @@ def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
     except Exception:  # noqa: BLE001
         pass
 
+    # 2026-12-09 tmp governance (10h battle-3): _runtime_cache/tmp missing from merge table,
+    # historical pile-up GBs (3.6GB measured: thousands of oob_hits empty probes + old scan/pytest logs + conv.zip).
+    # Rules (safety first):
+    #   (1) 0-byte cold files deleted directly (empty probes carry no info);
+    #   (2) cold files (mtime > junk_max_age_h and not live) go into tmp_archive.zip;
+    #   (3) non-empty oob_hits_*.txt EXEMPT - OOB hit evidence, running scans poll them;
+    #   (4) tmp subdirectories untouched (browser profile etc. live dirs).
+    try:
+        tmp_zip = os.path.join(base, 'tmp', 'tmp_archive.zip')
+        _tmp_dir = os.path.join(base, 'tmp')
+        _tmp_cold = []
+        for p in _glob.glob(os.path.join(_tmp_dir, '*')):
+            if not os.path.isfile(p):
+                continue
+            _bn = os.path.basename(p)
+            if _bn == 'tmp_archive.zip':
+                continue
+            try:
+                _sz = os.path.getsize(p)
+                _age_ok = (now - os.path.getmtime(p)) > junk_max_age_h * 3600.0
+            except OSError:
+                continue
+            if _sz == 0 and _age_ok and not _is_live(p):
+                _rm(p, 'empty_deleted')
+                continue
+            if _bn.startswith('oob_hits_'):
+                continue  # (3) OOB evidence exempt
+            if _age_ok and not _is_live(p):
+                _tmp_cold.append(p)
+        _zip_into(tmp_zip, sorted(set(_tmp_cold), key=os.path.getmtime), 'tmp_merged')
+    except Exception:  # noqa: BLE001
+        pass
+
     for _cd in ("ruff", "pytest"):
         cdir = os.path.join(base, _cd)
         try:
@@ -3105,6 +3242,19 @@ async def _read_response(resp: aiohttp.ClientResponse) -> Tuple[int, str, Dict]:
         from vulnclaw.core.session_watchdog import note_response
         note_response(str(resp.url), resp.status, text)
     except Exception:  # noqa: BLE001
+        audit_suppressed()
+
+    # 2026-12-06 WAF 哨兵（goal Round2）：同一出口挂中途 WAF 拦截观测（头指纹=强证据，
+    # 正文措辞+403/429=弱证据）。per-host 滑动窗口，达阈值事件由编排层消费做降级。
+    try:
+        from vulnclaw.core.waf_sentinel import note_response as _waf_note
+        _waf_ev = _waf_note(str(resp.url), resp.status, resp.headers, text)
+        if _waf_ev:
+            try:
+                logger.warning(f"🛡️ [WAF哨兵] {_waf_ev['host']} 拦截证据达标（streak={_waf_ev.get('streak')}, ratio={_waf_ev.get('ratio')}）→ 后续任务降级")
+            except Exception:  # noqa: BLE001
+                audit_suppressed()
+    except Exception:  # noqa: BLE001 - 哨兵故障不影响主流程
         audit_suppressed()
 
     return resp.status, text, _CIHeaders(resp.headers)
@@ -4403,7 +4553,7 @@ def normalize_target_url(raw: str, default_scheme: str = "https") -> str:
     if m and "." not in m.group(1):
         scheme = m.group(1).lower()
         rest = s[m.end():]
-        if scheme not in ("http", "https"):
+        if scheme not in ("http", "https", "redis"):
             logger.warning(f"⚠️ 目标协议 {scheme}:// 非 http(s)，已按 {default_scheme} 处理: {raw}")
             scheme = default_scheme
     elif s.startswith("//"):

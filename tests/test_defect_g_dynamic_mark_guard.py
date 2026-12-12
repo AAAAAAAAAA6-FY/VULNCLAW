@@ -195,6 +195,7 @@ class TestMarkActuallyAppearsInOutput:
             [sys.executable, "scripts/fixture_branch_audit.py", "--out", str(_out)],
             cwd=str(_ROOT), capture_output=True, text=True,
             encoding="utf-8", errors="replace", env=env, timeout=600,
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
         assert p.returncode == 0, f"审计脚本跑失败：{p.stderr[-300:]}"
 

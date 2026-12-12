@@ -42,7 +42,8 @@ class _FlakyGet:
         self.calls[path] = n
         if path in self.flaky and n == 1:
             raise asyncio.TimeoutError()
-        return (200, "ok", {})
+        # R137 软404折叠语义: 同指纹 body>=5 次会被折叠, 模拟体必须按路径给出不同内容（真实清单文件互不相同）
+        return (200, "ok-" + path, {})
 
 
 class _DeadGet:
@@ -57,7 +58,8 @@ class _DeadGet:
         self.calls[path] = self.calls.get(path, 0) + 1
         if path in self.dead:
             raise asyncio.TimeoutError()
-        return (200, "ok", {})
+        # R137 软404折叠语义: 同指纹 body>=5 次会被折叠, 模拟体必须按路径给出不同内容（真实清单文件互不相同）
+        return (200, "ok-" + path, {})
 
 
 def test_a_class_candidate_survives_one_transient_cancel(monkeypatch):

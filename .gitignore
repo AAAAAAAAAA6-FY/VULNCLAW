@@ -280,3 +280,7 @@ thirdparty/retirejs/
 thirdparty/wordlists/
 thirdparty/ysoserial_net/
 
+
+
+# interactsh 客户端运行时配置目录（工具产物，2026-12-07）
+interactsh-client/

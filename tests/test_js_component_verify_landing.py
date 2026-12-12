@@ -326,8 +326,10 @@ def _fake_get(body: str, status: int = 200):
 async def test_engine_emits_component_structured_fields(monkeypatch):
     monkeypatch.setattr(engine_mod, "async_get", _fake_get("/*! jQuery v1.7.1 */"))
     findings = await JsLibraryCveEngine().scan(_JS_URL, session=None)
-    assert len(findings) == 1, findings
-    f = findings[0]
+    # 2026-12-07：retire.js 数据面接线后单 URL 产多条 CVE——结构化字段断言改为
+    # 在产出中定位目标组件（lib+ver 匹配）的那条。
+    assert len(findings) >= 1, findings
+    f = next(x for x in findings if x.get("component_library") == _LIB and x.get("component_version") == _VER)
     assert f.get("component_library") == _LIB
     assert f.get("component_version") == _VER
     assert str(f.get("component_cve", "")).startswith("CVE-")

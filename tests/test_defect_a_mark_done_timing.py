@@ -447,8 +447,13 @@ class TestGlobalScanKeepsEngineOutput:
         assert orch.metrics == [(_P0_ENGINE, True, False)], (
             f"成功路径的指标必须是 hit=True/error=False，实收 {orch.metrics}"
         )
-        assert ledger.runs == [(_P0_TARGET, _P0_ENGINE, 1)], (
-            f"成功路径必须记 record_run(findings=1)，实收 {ledger.runs}"
+        # 2026-12-11 R10.9：施工⑥结果级补行只补**与基址 path 不同**的端点。
+        # 本用例 finding url=/x（!= 基址 /）⇒ 基址行 + /x 补行 = 2 行（端点级可见性）。
+        assert ledger.runs == [
+            (_P0_TARGET, _P0_ENGINE, 1),
+            ("https://p0.example.com/x", _P0_ENGINE, 1),
+        ], (
+            f"成功路径必须记基址 record_run(findings=1) + /x 端点补行，实收 {ledger.runs}"
         )
         assert ledger.failed == [], f"成功路径**不得**记成失败：{ledger.failed}"
 

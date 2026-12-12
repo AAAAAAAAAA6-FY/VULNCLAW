@@ -45,6 +45,7 @@ def _tracked_cred_files() -> list:
     """已入 git 的凭证摘要（只看 git 追踪的，避免被本地未提交文件误导）。"""
     try:
         out = subprocess.run(["git", "ls-files", "docs/reports/"],
+                                 stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
                              cwd=str(ROOT), capture_output=True, text=True, check=True).stdout
     except Exception:  # noqa: BLE001 - [default_val] 无报告即空列表
         return []

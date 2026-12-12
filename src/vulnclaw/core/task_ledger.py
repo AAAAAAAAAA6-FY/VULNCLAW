@@ -35,12 +35,35 @@ __all__ = ["ledger_emit", "ledger_path", "ledger_tool_degraded",
 LEDGER_DIR = os.environ.get("VULNCLAW_LEDGER_DIR") or os.path.join("_runtime_cache", "ledger")
 LEDGER_PATH = os.path.join(LEDGER_DIR, "task_events.jsonl")
 
+# Round45 (2026-12-07): 账本体量治理——主文件无限追加会让报告聚合读放大（283MB 实测），
+# 且全量口径已改为 since_ts 本轮窗口。这里做写侧轮转：超过阈值把主文件改名为
+# task_events.<epoch_ms>.jsonl（与历史人工分片命名一致），只改名不删除（对账恒等式
+# 需要完整历史）。检查频率按计数摊薄（每 _CHECK_EVERY 次 emit 才 stat 一次）。
+_MAX_BYTES = int(os.environ.get("VULNCLAW_LEDGER_MAX_BYTES") or 64 * 1024 * 1024)
+_CHECK_EVERY = 8192
+_emit_count = 0
+
 _lock = threading.Lock()
 _disabled = False
 
 
 def ledger_path() -> str:
     return LEDGER_PATH
+
+
+
+def _rotate_if_needed() -> None:
+    """主文件超阈值时改名分片（内部持锁调用；任何异常吞掉不影响 emit）。"""
+    try:
+        if not os.path.exists(LEDGER_PATH):
+            return
+        if os.path.getsize(LEDGER_PATH) < _MAX_BYTES:
+            return
+        stamp = str(int(time.time() * 1000))
+        os.replace(LEDGER_PATH, os.path.join(LEDGER_DIR, f"task_events.{stamp}.jsonl"))
+    except Exception:  # noqa: BLE001 - 轮转失败不影响记账（宁可大文件也不丢事件）
+        pass
+
 
 
 def ledger_emit(event: str, task_id: Any, **fields: Any) -> None:
@@ -64,6 +87,10 @@ def ledger_emit(event: str, task_id: Any, **fields: Any) -> None:
         line = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
         os.makedirs(LEDGER_DIR, exist_ok=True)
         with _lock:
+            global _emit_count
+            _emit_count += 1
+            if _emit_count % _CHECK_EVERY == 0:
+                _rotate_if_needed()
             with open(LEDGER_PATH, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
     except Exception:  # noqa: BLE001 - Ledger module contract: never raise on marking (directory read-only/disk full, silently skip).

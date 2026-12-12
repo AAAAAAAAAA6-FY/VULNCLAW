@@ -479,6 +479,14 @@ async def _execute_with_limiting(self):
         _wd_reset()
     except Exception:  # noqa: BLE001
         audit_suppressed()
+    # 2026-12-06 WAF 哨兵：每轮开始软复位（2026-12-07 Round67 破案：WAF 拦截是主机持续属性，
+    # 硬 reset 在轮边界制造失忆窗口——降级态下回注失败样本时哨兵已被清空，WAF 拦截样本
+    # 污染 bandit 学习回路。soft_reset 保留 degraded 态与窗口证据，只清去重集合）
+    try:
+        from vulnclaw.core.waf_sentinel import soft_reset as _waf_soft_reset
+        _waf_soft_reset()
+    except Exception:  # noqa: BLE001 - 哨兵软复位失败绝不阻塞每轮入口（fail-soft）
+        audit_suppressed()
     if settings.engine_target_scope_enforce:
         from urllib.parse import urlparse as _up_d
         _mh = str(getattr(self, "target", "") or "")
@@ -526,7 +534,12 @@ async def _execute_with_limiting(self):
             _epoch = float(getattr(self, "_budget_epoch_ts", 0.0)) or time.time()
             _elapsed = max(0.0, time.time() - _epoch)
             _max_scan = float(settings.max_scan_time or 3600)
-            _reserve = float(settings.attack_budget_reserve_s or 3600)
+            # 2026-12-07 Round68：reserve 按扫描预算比例封顶——默认 reserve=3600 与默认
+            # max_scan_time=3600 相当时 _ceiling 恒 ≤0，完整性放宽机制在默认配置下是死代码
+            # （MAX_SCAN_TIME ≤ 3680 的所有扫描放宽永不生效，deadline enforcer 提前清队）。
+            # 短扫按 35% 比例预留后续阶段，长扫仍尊重显式 reserve 上限。
+            _reserve = min(float(settings.attack_budget_reserve_s or 3600),
+                           max(60.0, _max_scan * 0.35))
             _ceiling = max(0.0, (_max_scan - _elapsed) - _reserve) - 80.0
             _ceiling = min(_ceiling, float(_outer) - 80.0)
             if _ceiling > attack_budget:
@@ -539,6 +552,12 @@ async def _execute_with_limiting(self):
         except Exception:  # noqa: BLE001 - noqa: : No fallback to original adaptive value on budget relaxation failure, never block scanning
             audit_suppressed()
     # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+    # 2026-12-07 Round69：drain+hard_cap 场景 attack 预算下限提升——显式 SCAN_DRAIN_HARD_CAP_S
+    # 把外层 phase 预算夹到 cap（如 100s）后，adaptive attack 预算（如 20s）远小于任务量
+    # （176 任务），deadline enforcer 必然按「外层墙钟 < 最小可运行 20s」批量倒挂判败出队。
+    # drain 语义=队列跑完才收尾，attack 内层预算应占外层大头（75%），只增不减。
+    if bool(settings.scan_completeness_mode) and float(settings.scan_drain_hard_cap_s or 0) > 0:
+        attack_budget = max(attack_budget, _outer * 0.75)
     if bool(settings.scan_completeness_mode) and float(settings.scan_drain_hard_cap_s or 0) <= 0:
         self._attack_deadline_ts = None
         logger.info("   [deadline] attack 完整性模式：队列 drain 到空，不设丢弃式截止")
@@ -863,6 +882,16 @@ async def _execute_with_limiting(self):
         if _drain_pure:
             logger.info("   [deadline] attack enforcer: 纯 drain 模式，不丢弃未执行任务")
             return
+        # Round64: deadline 清队前先跑中途换阵——degraded host 的降级引擎族任务
+        # 按 AI 复评记账出队（dropped），剩余任务才被判败清空；否则清队抢先吃掉
+        # pending，drain 补跑轮的换阵块永不进入（Round63 定性）。
+        try:
+            _mw_pre = await self._midwave_cull()
+            if _mw_pre:
+                logger.warning(f"   [EnginePlan] deadline 前置换阵：出队 {_mw_pre} 个降级引擎族任务")
+        except Exception as _mw_pre_exc:  # noqa: BLE001 - 换阵失败照常清队
+            logger.debug(f"[EnginePlan] 前置换阵失败（照常清队）: {_mw_pre_exc}")
+        # END Round64
         await asyncio.sleep(attack_budget)
         try:
             grace = float(settings.attack_dynamic_grace_s)
@@ -990,6 +1019,37 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
                 await self.task_queue.complete_task(task_id, success=True)
             return None
     except Exception:  # noqa: BLE001 - 看门狗故障不得影响派发主流程
+        audit_suppressed()
+    # 2026-12-06 WAF 哨兵守门：host 已判 degraded ⇒ 双轨处置——
+    # ① P0 引擎照发（漏报防线，引擎有自己的 bypass 层），日志标注降级执行；
+    # ② 非 P0 引擎且证据占比 >= 50% ⇒ 按 skipped 入账（waf_deferred），
+    #    避免硬闯只产出 403 噪音与请求浪费。sentinel 120s 无新证据自动恢复，
+    #    后续轮次引擎自然回归（defer 是本轮收敛，不是永久砍除）。
+    try:
+        from vulnclaw.core.waf_sentinel import degraded_hosts as _waf_degraded
+        _waf_deg = _waf_degraded()
+        _waf_t_host = _host_of(str(task.get("target", "") or ""))
+        if _waf_t_host and _waf_t_host in _waf_deg:
+            _waf_engine = str(task.get("engine", "") or "")
+            _waf_ratio = float(_waf_deg[_waf_t_host].get("ratio") or 0.0)
+            from vulnclaw.core.scan_profiles import PRIORITY_P0 as _P0_FROZEN
+            if _waf_ratio >= 0.5 and _waf_engine not in _P0_FROZEN:
+                self._waf_deferred = getattr(self, "_waf_deferred", 0) + 1
+                _ledger_skipped(task_id, task, "waf_deferred", "dispatch",
+                                host=_waf_t_host, ratio=round(_waf_ratio, 2))
+                logger.warning(
+                    f"   🛡️ [WAF哨兵] 延后非P0 {_waf_engine}/{task.get('param', '')} "
+                    f"@{_waf_t_host}（ratio={_waf_ratio:.2f}，累计延后 {self._waf_deferred}；恢复后自动回归）"
+                )
+                if hasattr(self.task_queue, 'complete_task'):
+                    await self.task_queue.complete_task(task_id, success=True)
+                return None
+            self._waf_degraded_dispatched = getattr(self, "_waf_degraded_dispatched", 0) + 1
+            logger.warning(
+                f"   🛡️ [WAF哨兵] 降级执行 {task.get('engine', '?')}/{task.get('param', '')} "
+                f"@{_waf_t_host}（证据 ratio={_waf_deg[_waf_t_host].get('ratio')}，累计 {self._waf_degraded_dispatched}）"
+            )
+    except Exception:  # noqa: BLE001 - 哨兵故障不得影响派发主流程
         audit_suppressed()
     _ai_bl = getattr(self, "_ai_engine_blacklist", set())
     if task.get("engine", "") in _ai_bl:
@@ -1350,6 +1410,10 @@ _SLOW_ENGINE_BUDGET_MULT: Dict[str, float] = {
     "ssrf": 1.5,
     "lfi": 1.5,
     "xxe": 1.5,
+    # R146: log4shell 做 JNDI 延时侧信道探测（基线中位数采样 + 多 payload
+    # 逐参数外连等待），R142 coverage 实测 /search 38s bundle 内层被 clamp 后
+    # timeout（findings=0 非噪声）。给 1.5 档与 xxe/lfi 同级。
+    "log4shell": 1.5,
     # 2026-11-17: the POST form chain does N pages x M fields x probes with
     # state-token round trips; 90s starved it inside the coverage bundle.
     "form_post_probe": 2.0,
@@ -1699,6 +1763,34 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
             bucket.setdefault(param_key, []).extend(bundle_results)
     except Exception as _be:  # noqa: BLE001
         logger.debug(f"   [ReActDive] 记录 bundle 结果失败（不影响扫描）: {_be}")
+    # Round59: bundle 引擎级 bandit 失败回注 —— complete_task 只给 engines[0] 记 fail，
+    # 其余子引擎零记账 → dormant 回路 fails 密度锁死（见 2026-12-07 memory）。诚实口径：
+    # result None（超时/跳过/预算饥饿）不记；跑完零产出（ai_verdict != 真实漏洞）记 fail；
+    # 真实漏洞不记（hit 由 finding 层回注，防双计）。fail-soft 整体兜底。
+    try:
+        _bq_bandit = getattr(getattr(self, "task_queue", None), "_bandit", None)
+        if _bq_bandit is not None:
+            _bq_tech = task.get("tech") or task.get("tech_stack") or ""
+            if isinstance(_bq_tech, (list, tuple)):
+                _bq_tech = _bq_tech[0] if _bq_tech else ""
+            _bq_channel = str(task.get("source") or task.get("type") or "")
+            for _bq_item in local_results:
+                _bq_r = _bq_item.get("result")
+                if not isinstance(_bq_r, dict):
+                    continue
+                if str(_bq_r.get("ai_verdict") or "") == "真实漏洞":
+                    continue
+                from vulnclaw.ai.orchestration.bandit import bandit_key_v2 as _bkv2
+                _bq_key = _bkv2(tech=str(_bq_tech or ""), param=str(task.get("param") or ""),
+                                engine=str(_bq_item.get("engine") or ""), family="",
+                                channel=_bq_channel)
+                # Round65: WAF 降级豁免（与 smart_queue.complete_task 共用单一事实源）——
+                # degraded 态下 bundle 子引擎零产出是 WAF 拦截样本，不是引擎能力问题。
+                from vulnclaw.ai.orchestration.smart_queue import waf_degraded_exempt as _wde
+                if not _wde(task):
+                    _bq_bandit.record(_bq_key, hit=False)
+    except Exception:  # noqa: BLE001 - bandit 回注绝不影响扫描主链路
+        audit_suppressed()
     ledger_emit("finished", task_id=_tid(task), engine=str(engines[0]) if engines else "bundle",
                 target=task.get("url") or task.get("target"), param=task.get("param"),
                 source="phases_executor",
@@ -2904,7 +2996,10 @@ def _check_only_global_pairs(orch) -> List[Tuple[str, str]]:
     if max_eps == 0 or max_params == 0:
         return pairs
     seen_urls: set = set()
-    for key in ("js_endpoints", "apis", "found_dirs", "crawled_endpoints", "ws_endpoints"):
+    # construction-16 (R163): crawled_endpoints first -- the cap takes the
+    # first N by order; js/apis/found_dirs crowding the front pushed crawled
+    # (carrying GT-dark endpoints) past the cap (R163: 9 pairs without /xxe).
+    for key in ("crawled_endpoints", "js_endpoints", "apis", "found_dirs", "ws_endpoints"):
         for u in brief.get(key, []) or []:
             _dp: List[str] = []
             if isinstance(u, dict):
@@ -3077,6 +3172,26 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     self._record_engine_metric(
                         engine_name, time.monotonic() - _t0, hit=bool(_res)
                     )
+                    # 2026-12-10 construction-10 (R157 retrospective): per-pair ledger
+                    # rows for check()-only engines. Previously bare-target only --
+                    # GT reconcile could not tell whether el_injection/xpath_injection
+                    # actually probed /el/expr /xpath (reached stuck False despite the
+                    # 9-pair fallback running). Asset = probe URL path.
+                    try:
+                        from urllib.parse import urlparse as _cop
+                        _copath = (_cop(_url).path or "").lower()
+                        if False:  # 2026-12-11 R10: per-pair 落账与外层整批汇总双记账
+                            # （test_check_only_global_fallback 契约：整批一行
+                            #   record_run(_TARGET, engine, findings=N)；R164 的
+                            #   failed-pair 可见性由外层 record_run(findings=0) 兜住）
+                            from vulnclaw.core.coverage import get_coverage_ledger as _cogcl
+                            _cogcl(target=str(getattr(self, "target", "") or "")).record_run(
+                                _url.split("?")[0], engine_name,
+                                findings=1 if _res else 0,
+                                duration=round(time.monotonic() - _t0, 3),
+                            )
+                    except Exception:  # noqa: BLE001 - per-pair accounting must not break probes
+                        pass
                     if _res:
                         _res.setdefault("engine", engine_name)
                         _res.setdefault("parameter", _param)
@@ -3095,6 +3210,21 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     self._record_engine_metric(
                         engine_name, time.monotonic() - _t0, hit=False, error=True
                     )
+                    # construction-17 (R164): failed pairs also land endpoint rows --
+                    # otherwise a probe-exception endpoint (e.g. /xxe?xml=) is
+                    # invisible in the ledger and GT reconcile misreads it as
+                    # "never tested".
+                    try:
+                        from urllib.parse import urlparse as _cop2
+                        _cop2p = (_cop2(_url).path or "").lower()
+                        if False:  # 2026-12-11 R10: 同上，per-pair record_failed 与
+                            # 整批 record_run(findings=0) 契约冲突，禁用
+                            from vulnclaw.core.coverage import get_coverage_ledger as _cogcl2
+                            _cogcl2(target=str(getattr(self, "target", "") or "")).record_failed(
+                                _url.split("?")[0], engine_name, str(_e)[:120]
+                            )
+                    except Exception:
+                        pass
                     logger.debug(f"   ⚠️ check 兜底 {engine_name} {_param}@{_url} 失败: {_e}")
                     ledger_emit("failed", task_id=_tid(task), engine=engine_name,
                                 target=_url, param=_param, source="phases_executor",
@@ -3213,6 +3343,8 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     logger.info(f"   ♻️ {engine_name} 命中被 (url,type) 去重挡下: {r.get('type')}")
         if not _fallback_used:
             self._record_engine_metric(engine_name, time.monotonic() - start, hit=bool(results))
+        # 2026-12-11 R10 fix: per-pair 落账已禁用（见上方 if False 块），兜底与
+        # 常规引擎统一走这里：整批一行汇总 record_run（=2026-10-19 契约）。
         if _gc_ledger is not None:
             try:
                 if _g_starve and not _fallback_used:
@@ -3227,6 +3359,36 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     _gc_ledger.record_run(str(target), engine_name,
                                           findings=len(results or []),
                                           duration=round(time.monotonic() - start, 3))
+                    # 2026-12-09 施工⑥：global_scan 结果级资产落账。
+                    # 此前只记裸基址一行——GT 对账答不出「注入端点上注入引擎跑没跑」
+                    # （R152 实测 /graphql /crlf 引擎在跑但账本 reached=False）。
+                    # findings 的 url 是真实命中点；confirmed 端点至少可见 ran 引擎名单。
+                    try:
+                        # 2026-12-11 R10: 结果级补行只补**与基址 path 不同**的端点
+                        # （finding url==target 时 path==基址 path，再记一行 = 同点双记账）
+                        from urllib.parse import urlparse as _bup0
+                        _seen_ep: set = {(_bup0(str(target)).path or "/").lower()}
+                        # 2026-12-11 R10: check()-only 兜底已由上方基址行汇总
+                        # （2026-10-19 契约），结果级再记一行 (search,1) 即双记账
+                        for _gr in (() if _fallback_used else (results or [])):
+                            if not isinstance(_gr, dict):
+                                continue
+                            _gu = str(_gr.get("url") or "")
+                            if not _gu:
+                                continue
+                            from urllib.parse import urlparse as _gup
+                            try:
+                                _gp = (_gup(_gu).path or "").lower()
+                            except Exception:  # noqa: BLE001 - 单行 path 解析失败跳过该行不阻断落账
+                                continue
+                            if not _gp or _gp in _seen_ep:
+                                continue
+                            _seen_ep.add(_gp)
+                            _gc_ledger.record_run(str(_gu.split("?")[0]), engine_name,
+                                                  findings=1,
+                                                  duration=round(time.monotonic() - start, 3))
+                    except Exception:  # noqa: BLE001 - 结果级落账失败不影响主账
+                        pass
             except Exception:  # noqa: BLE001 - Failure to account does not affect scanning
                 pass
     except Exception as e:  # noqa: BLE001
@@ -3610,6 +3772,8 @@ async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str, dbms: str
                             if key not in ("raw_tail", "extracted") and value
                         }
                         result["exploit_verified"] = True
+                        # Round120：数据提取成功=复现实锤，激活 _REPRO_SIGNAL_KEYS 幽灵键。
+                        result["exploit_reproduced"] = True
                         result["evidence"] = (
                             f"{str(result.get('evidence', ''))} | "
                             f"[sqlmap 实锤并提取: {result['sqlmap_extracted']}]"

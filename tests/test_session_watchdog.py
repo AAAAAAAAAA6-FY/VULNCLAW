@@ -1,14 +1,40 @@
 # -*- coding: utf-8 -*-
-"""会话过期看门狗测试。"""
-def test_watchdog_flags_repeated_login_pages():
-    """同一 host 连续 2 次登录页（200 + 表单特征）⇒ 过期事件；单次不触发。"""
+"""会话过期看门狗测试。
+
+施工⑦（2026-12-09 R151 复盘）语义收紧：公开登录页（200 + 密码表单）不再
+构成过期证据——无鉴权目标的登录页是正常形态（local_lab 实证：/login 200
++ 表单把 weak_credential 探测记成过期证据，130 个任务被饿死）。200 路径
+必须携带「过期语义」文案；401/403+特征路径不变。
+"""
+def test_watchdog_public_login_page_never_triggers():
+    """公开登录页（200+表单，无过期文案）反复出现也不该触发（施工⑦ 回归）。"""
     from vulnclaw.core.session_watchdog import note_response, expired_hosts, reset
     reset()
     login = '<html><body><form><input type="password" name="password"></form></body></html>'
-    ev1 = note_response('https://t.example.com/item?id=1', 200, login)
+    for i in range(5):
+        note_response(f'https://t.example.com/item?id={i}', 200, login)
+    assert expired_hosts() == {}, '公开登录页是正常形态，不得武装看门狗'
+
+
+def test_watchdog_expiry_copy_200_triggers():
+    """200 + 过期语义文案（会话过期/登录已过期）⇒ 达阈值触发。"""
+    from vulnclaw.core.session_watchdog import note_response, reset
+    reset()
+    body = '<html>登录已过期，请重新登录</html>'
+    assert note_response('https://t.example.com/a', 200, body) is None
+    ev = note_response('https://t.example.com/b', 200, body)
+    assert ev and ev['event'] == 'session_expired'
+
+
+def test_watchdog_flags_repeated_login_pages():
+    """401+登录特征连续 2 次 ⇒ 过期事件（原语义保留在 401 路径）。"""
+    from vulnclaw.core.session_watchdog import note_response, expired_hosts, reset
+    reset()
+    login = '<html><body>请登录 <input type="password"></body></html>'
+    ev1 = note_response('https://t.example.com/item?id=1', 401, login)
     assert ev1 is None, '单次命中不该触发'
-    note_response('https://t.example.com/item?id=2', 200, 'plain page')  # 正常页重置不了（按次数累计）
-    ev2 = note_response('https://t.example.com/item?id=3', 200, login)
+    note_response('https://t.example.com/item?id=2', 401, 'plain page')  # 正常页重置不了（按次数累计）
+    ev2 = note_response('https://t.example.com/item?id=3', 401, login)
     assert ev2 and ev2['event'] == 'session_expired'
     assert ev2['host'] == 't.example.com'
     assert 't.example.com' in expired_hosts()

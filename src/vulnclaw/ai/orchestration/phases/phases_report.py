@@ -1403,6 +1403,21 @@ async def _generate_report(self) -> Dict:
         from vulnclaw.core.dedupe import deterministic_dedupe
         _raw = list(report.get("vulnerabilities") or [])
         _kept, _ambiguous = deterministic_dedupe(_raw)
+        try:
+            # 2026-12-12 (R11): 同簇路径变体折叠 —— struts2 复扫 47 条 CRLF-Cookie 洪水实证。
+            # 折叠开关与阈值在 core/dedupe._fold_threshold 内读取（异常兜底默认开）。
+            from vulnclaw.core.dedupe import _fold_path_variants, _fold_threshold
+            _fold_min = _fold_threshold()
+            if _fold_min >= 2:
+                _kept, _folded_groups = _fold_path_variants(_kept, _fold_min)
+                if _folded_groups:
+                    _ambiguous = list(_ambiguous) + list(_folded_groups)
+                    logger.info(
+                        "   [去重] 路径变体折叠: %d 条折叠为 %d 个代表（同 host+type+param 仅 path 不同）"
+                        % (sum(g.get("count", 0) for g in _folded_groups), len(_folded_groups))
+                    )
+        except Exception as _fold_exc:  # noqa: BLE001 - 折叠失败退回未折叠结果，绝不影响出报告
+            logger.debug(f"路径变体折叠失败（忽略，保留未折叠结果）: {_fold_exc}")
         report["vulnerabilities"] = _kept
         try:
             _SEV_VALID = ("Critical", "High", "Medium", "Low", "Info")

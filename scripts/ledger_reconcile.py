@@ -68,11 +68,17 @@ KNOWN_EVENTS = {
     # 账本发了、消费者不认）。它是**子步骤观测**（任务级事件之外的工具选择留痕），
     # 刻意 `task_id=None`，故同时登记为设计协议事件。
     "tool_selected",
+    # 2026-12-07: SIGKILL gap reap event (scan_main._reap_stale_scan_sentinel)
+    "scan_abnormal_exit",
+    # 2026-12-07：capability_dispatch 子步骤观测（同 tool_selected 族，历史 1 条）。
+    "tool_candidates",
 }
 # 刻意 task_id=None 的子步骤观测事件（不是"漏传 task_id"）。
 # 判据：事件自身带足以下任一自述字段 ⇒ 它描述的是子步骤而非任务。
 PROTOCOL_NONE_TASK_EVENTS = {
     "tool_selected": ("capability", "tool", "selector"),
+    "scan_abnormal_exit": ("reason", "pid"),
+    "tool_candidates": ("capability", "selector"),
 }
 TERMINAL = {"finished", "failed"}
 # finding/verify 轨与汇总行的 kind 标签（见模块 docstring 轨口径）
@@ -127,7 +133,7 @@ def _fkey(r):
             str(r.get("param") or ""))
 
 
-def reconcile(path, no_summary=False, only_process=None):
+def reconcile(path, no_summary=False, only_process=None, since: float = 0.0):
     recs, _ = _load(path)
     # 2026-10-24 进程/队列隔离（R33 教训）：账本是进程级共享追加文件，而 SmartTaskQueue
     # 有多个实例（orchestrator 主队列 / dag_executor 装配队列 / pytest 夹具各一个）。
@@ -141,6 +147,17 @@ def reconcile(path, no_summary=False, only_process=None):
                 continue
             _q = str((_r.get("detail") or {}).get("queue_id") or "")
             if _q.startswith(_pfx):
+                _kept.append(_r)
+        recs = _kept
+    # 2026-12-07：--since 窗口对账（历史缺口与未来扫描分离审计）。
+    # 非法半行（SIGKILL 写一半）无 ts 可判，保留计数——I0 是独立的口径项。
+    if since > 0:
+        _kept = []
+        for _r in recs:
+            if "_bad_line" in _r:
+                _kept.append(_r)
+                continue
+            if float(_r.get("ts") or 0) >= since:
                 _kept.append(_r)
         recs = _kept
     ev = collections.Counter()
@@ -302,7 +319,12 @@ def reconcile(path, no_summary=False, only_process=None):
         lines.append("进程过滤: queue_id 前缀 %s（无 queue_id 的历史数据已排除）" % only_process)
     lines.append("事件总数: %d   task_id 数: %d   坏行: %d" % (len(recs), len(per_task), bad))
     if bad:
-        emit("FAIL", "I0", "存在 %d 行非法 JSON" % bad)
+        # 2026-12-07：--since 窗口下坏行无法判窗（无 ts），只提示不 FAIL——
+        # 既往窗口的半行（SIGKILL 写一半）用全量对账查看。
+        if since > 0:
+            lines.append("[INFO] I0 %d 行非法 JSON（既往窗口，--since 模式不判）" % bad)
+        else:
+            emit("FAIL", "I0", "存在 %d 行非法 JSON" % bad)
     lines.append("")
     lines.append("--- 事件计数 ---")
     for k, n in ev.most_common():
@@ -476,8 +498,11 @@ def main():
     ap.add_argument("--no-summary", action="store_true", help="省略每 task_id 事件序列段")
     ap.add_argument("--process", default=None,
                     help="只对某进程的队列对账（queue_id 前缀 p<pid>）；账本跨进程共享时必用")
+    ap.add_argument("--since", default="0",
+                    help="只对账 ts >= 此 unix 时间戳的事件（历史缺口与未来扫描分离审计）")
     a = ap.parse_args()
-    ok, report = reconcile(a.ledger, no_summary=a.no_summary, only_process=a.process)
+    ok, report = reconcile(a.ledger, no_summary=a.no_summary, only_process=a.process,
+                           since=float(a.since))
     print(report)
     return 0 if ok else 1
 

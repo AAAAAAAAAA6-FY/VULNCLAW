@@ -47,6 +47,8 @@ _OOB_MAX_WAIT_S = 12
 # Not an extra privilege, must share the same request budget with in-band.
 _OOB_RESERVE_SLOTS = 2
 # Minimum retained quota for in-band probe: so small that even in-band cannot run, it is better not to do out-of-band.
+# Wildcard grep probe (base + wc) also spends the same shared request budget.
+_WC_RESERVE_SLOTS = 2
 _BUDGET_MIN_INBAND = 2
 
 
@@ -1778,21 +1780,29 @@ class CMDIEngine(BaseEngine):
             payloads = payloads[:8]
 
         _req_budget = int(self.max_payloads) if self.max_payloads else len(payloads)
+        # 通配符探针（base+wc）与带内主循环、带外回环共享同一份请求预算：
+        # 先按最小 2 个请求预留通配符探针额度（预算不足则缩到剩余可用），
+        # 再预留带外回环，最后把带内主循环砍到余量。
+        _wc_budget = max(0, min(_WC_RESERVE_SLOTS, _req_budget - _BUDGET_MIN_INBAND))
         _oob_slots = 0
-        if _req_budget > _BUDGET_MIN_INBAND:
-            _oob_slots = min(_OOB_RESERVE_SLOTS, _req_budget - _BUDGET_MIN_INBAND)
-            payloads = payloads[:max(_BUDGET_MIN_INBAND, _req_budget - _oob_slots)]
+        if _req_budget - _wc_budget > _BUDGET_MIN_INBAND:
+            _oob_slots = min(_OOB_RESERVE_SLOTS, _req_budget - _wc_budget - _BUDGET_MIN_INBAND)
+        _inband_n = max(_BUDGET_MIN_INBAND, _req_budget - _oob_slots - _wc_budget)
+        payloads = payloads[:_inband_n]
         self.log_debug(
-            f"CMDI {param} 请求预算={_req_budget} 带内={len(payloads)} 带外预留={_oob_slots}"
+            f"CMDI {param} 请求预算={_req_budget} 带内={len(payloads)} 通配符预留={_wc_budget} 带外预留={_oob_slots}"
         )
 
         _confirmed: Optional[Dict] = None
 
         # 族4修复2：带内判据打不中的 grep 通配符盲注形态（natas16），主循环前先试差分探针
         try:
-            _wc_finding = await self._probe_wildcard_grep(
-                url, param, parsed_query, session, _deadline
-            )
+            _wc_finding = None
+            if _wc_budget > 0:
+                _wc_finding = await self._probe_wildcard_grep(
+                    url, param, parsed_query, session, _deadline,
+                    max_requests=_wc_budget,
+                )
         except Exception as _wc_ex:
             self.log_debug("通配符探针异常(忽略): " + type(_wc_ex).__name__)
             _wc_finding = None
@@ -2291,13 +2301,16 @@ class CMDIEngine(BaseEngine):
         return [ln for ln in seg.splitlines() if ln.strip()]
 
     async def _probe_wildcard_grep(
-        self, url: str, param: str, parsed_query: str, session, deadline
+        self, url: str, param: str, parsed_query: str, session, deadline,
+        max_requests: int = _WC_RESERVE_SLOTS,
     ) -> Optional[Dict]:
         base_probe = "zzzqqqwwwx"
         wc_probes = ("[a]", "[e]", "[t]")
         try:
+            _spent = 0
             base_url = build_attack_url(url, param, base_probe, parsed_query)
-            resp = await async_get(base_url, session=session, timeout=10, no_retry=True)
+            resp = await async_get(base_url, session=session, timeout=_converge_timeout(10, _budget_remaining(deadline)), no_retry=True)
+            _spent += 1
             base_text = resp[1] if isinstance(resp, tuple) else await resp.text()
             base_lines = self._pre_block_lines(base_text)
         except Exception:
@@ -2306,10 +2319,16 @@ class CMDIEngine(BaseEngine):
             return None
         wc_counts = []
         wc_sample = ""
+        if _spent >= max_requests:
+            return None
+        _wc_left = max_requests - _spent
         for wc in wc_probes:
             try:
+                if _wc_left <= 0:
+                    return None
+                _wc_left -= 1
                 wc_url = build_attack_url(url, param, wc, parsed_query)
-                r2 = await async_get(wc_url, session=session, timeout=10, no_retry=True)
+                r2 = await async_get(wc_url, session=session, timeout=_converge_timeout(10, _budget_remaining(deadline)), no_retry=True)
                 wc_text = r2[1] if isinstance(r2, tuple) else await r2.text()
                 wc_lines = self._pre_block_lines(wc_text)
             except Exception:

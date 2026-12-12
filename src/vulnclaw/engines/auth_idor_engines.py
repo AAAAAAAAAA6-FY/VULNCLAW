@@ -339,7 +339,14 @@ class IDOREngine(BaseEngine):
 
     def _idor_url(self, ep: str, param: str, value: str) -> str:
         parsed = urlparse(ep)
-        if param == "id":
+        # t25 同步修复（2026-12-07）：_extract_id_params 对路径身份段产出语义别名
+        # （profile→uid / order→order_id，见 _SEG_PARAM_BY_WORD），但本方法此前只在
+        # param=="id" 时替换路径段——语义别名全部掉进 query 分支，无 query 的路径型
+        # URL 变成 /api/profile/1?uid=2，替换永远不生效 → IDOR 检出链零 finding。
+        # 口径：query 已含该 param → query 替换；否则路径段数字存在且 param 是语义
+        # 身份别名（ID_PARAMS 全集）→ 路径替换。
+        _path_m = re.search(r'/(\d+)(?=/|$)', parsed.path) if (param == "id" or param in self.ID_PARAMS) else None
+        if _path_m and param not in parse_qs(parsed.query):
             m = re.search(r'/(\d+)(?=/|$)', parsed.path)
             if m:
                 new_path = parsed.path[:m.start(1)] + value + parsed.path[m.end(1):]

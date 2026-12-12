@@ -151,7 +151,7 @@ def load_steps(src) -> List[Dict]:
     elif isinstance(src, str):
         try:
             data = json.loads(Path(src).read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 指令文件可为任意用户输入，读/解析失败必须转告而不是崩
             logger.warning(f"⚠️ [replay] 读取指令文件失败: {exc}")
             return []
     if isinstance(data, list):
@@ -247,7 +247,7 @@ async def _do_request(req: Dict, session, timeout: int = 15) -> Dict:
         ) as resp:
             text = await resp.text()
             return {"status": resp.status, "length": len(text or ""), "body_preview": (text or "")[:800]}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 回放请求失败折叠成 status=0 结果项，批处理不中断
         return {"status": 0, "length": 0, "body_preview": f"<请求失败: {exc}>"}
 
 
@@ -282,7 +282,7 @@ async def run_replay(orch, src, session=None) -> Dict:
         try:
             from vulnclaw.core.utils import get_shared_session as _gss
             session = await _gss()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 共享会话取不到时降级为自建会话，回放继续
             logger.warning(f"⚠️ [replay] 无法获取共享会话: {exc}")
             return report
 
@@ -332,7 +332,7 @@ async def run_replay(orch, src, session=None) -> Dict:
         if _own_session is not None:
             try:
                 await _own_session.close()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 会话关闭失败无补救动作，静默避免遮蔽主流程结果
                 pass
     logger.info(
         f"🔁 [replay] 完成：共 {report['total']} 步，执行 {report['executed']}，"

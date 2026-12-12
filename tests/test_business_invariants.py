@@ -403,3 +403,76 @@ class TestEngineCheckInvariantsRuntime:
         assert findings == []
         assert calls == [], "非候选参数端点仍发出 %d 条请求（fail-closed 被破坏）" % len(calls)
 
+class TestSchemeGateGlobalEngines:
+    """scheme 门守卫（2026-12-11 R10.7）：redis:// 目标裁掉 HTTP 全局引擎。
+
+    背景：vulhub-redis e2e 实测 HTTP 引擎对 6379 空转把墙钟烧到 300s 超时。
+    门逻辑提取为纯函数 _scheme_gate_global_engines（phases_taskgen）。
+    """
+
+    def test_redis_target_drops_http_engines(self):
+        from vulnclaw.ai.orchestration.phases.phases_taskgen import _scheme_gate_global_engines
+        kept, dropped = _scheme_gate_global_engines(
+            "redis://127.0.0.1:6379/", ["redis_unauth", "info_leak", "backup_file_leak"])
+        assert kept == ["redis_unauth"], "redis:// 目标应只保留协议匹配引擎，实际 kept=%r" % kept
+        assert dropped == ["backup_file_leak", "info_leak"], "HTTP 引擎应被裁掉并排序，实际 dropped=%r" % dropped
+
+    def test_http_target_pool_unchanged(self):
+        from vulnclaw.ai.orchestration.phases.phases_taskgen import _scheme_gate_global_engines
+        pool = ["info_leak", "backup_file_leak", "redis_unauth"]
+        for t in ("http://x.example.com/", "https://x.example.com/", "", None, "ftp://odd/"):
+            kept, dropped = _scheme_gate_global_engines(t, pool)
+            assert kept == pool and dropped == [], "非 redis:// 目标池必须原样返回（target=%r）" % (t,)
+
+    def test_generate_tasks_calls_scheme_gate(self):
+        """AST：_generate_tasks 必须真的调用 _scheme_gate_global_engines（防死代码复发）。"""
+        import ast as _ast
+        tree, _ = _parse(_TASKGEN_PATH)
+        gen = _find_func(tree, "_generate_tasks")
+        assert gen is not None, "phases_taskgen._generate_tasks 不存在"
+        calls = [
+            n for n in _ast.walk(gen)
+            if isinstance(n, _ast.Call)
+            and isinstance(n.func, _ast.Name) and n.func.id == "_scheme_gate_global_engines"
+        ]
+        assert calls, "_generate_tasks 未调用 _scheme_gate_global_engines：scheme 门沦为死代码"
+
+
+
+class TestDeepReconSchemeGate:
+    """recon 侧 scheme 门守卫（2026-12-11 R10.10）：非 http(s) 目标裁掉深度侦察 HTTP 步骤。
+
+    背景：vulhub-redis e2e 实测 FFUF 对 redis:// 烧 435s 零结果、同源爬虫 3 次重试失败。
+    门逻辑提取为纯函数 _deep_recon_scheme_gate（phases_recon）。
+    """
+
+    def test_redis_target_drops_http_steps(self):
+        from vulnclaw.ai.orchestration.phases.phases_recon import _deep_recon_scheme_gate
+        flags = _deep_recon_scheme_gate("redis://127.0.0.1:6379/")
+        assert flags == {"nuclei": False, "ffuf": False, "js": False,
+                         "ports": False, "http_like": False}, flags
+
+    def test_http_target_all_steps_pass(self):
+        from vulnclaw.ai.orchestration.phases.phases_recon import _deep_recon_scheme_gate
+        for t in ("http://x.example.com/", "https://x.example.com/", "x.example.com"):
+            flags = _deep_recon_scheme_gate(t)
+            assert all(flags[k] for k in ("nuclei", "ffuf", "js", "ports", "http_like")), (t, flags)
+
+    def test_deep_recon_internal_calls_scheme_gate(self):
+        """AST：_deep_recon_internal 必须真的调用 _deep_recon_scheme_gate（防死代码复发）。"""
+        import ast as _ast
+        recon_path = os.path.join(SRC, "vulnclaw", "ai", "orchestration", "phases", "phases_recon.py")
+        with open(recon_path, "r", encoding="utf-8") as fh:
+            tree = _ast.parse(fh.read())
+        fn = None
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.AsyncFunctionDef) and node.name == "_deep_recon_internal":
+                fn = node
+                break
+        assert fn is not None, "phases_recon._deep_recon_internal 不存在"
+        calls = [
+            n for n in _ast.walk(fn)
+            if isinstance(n, _ast.Call)
+            and isinstance(n.func, _ast.Name) and n.func.id == "_deep_recon_scheme_gate"
+        ]
+        assert calls, "_deep_recon_internal 未调用 _deep_recon_scheme_gate：scheme 门沦为死代码"

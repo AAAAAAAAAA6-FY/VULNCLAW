@@ -31,6 +31,11 @@ _ALLOWED = {
     "verify_internal_service_response",
     "verify_oob_callback_observed",
     "verify_webshell_executed",
+    # 注册表模式：以下 verifier 仅被本模块 BUILTIN_VERIFIERS 字典引用，
+    # 外部经注册表键消费（"redis_info_observed"/"cross_role_verified"），
+    # 文本扫描天然看不到 —— 与上方 verify_* 先例同类。
+    "verify_redis_info_observed",
+    "verify_cross_role",
 }
 
 

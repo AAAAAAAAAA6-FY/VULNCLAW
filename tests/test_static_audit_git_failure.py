@@ -64,7 +64,7 @@ def test_failure_is_recorded():
 def test_success_empty_is_not_failure():
     """git 成功但输出为空 ⇒ 不许被记成失败。"""
     with _isolated_dir() as d:
-        subprocess.run(["git", "init", "-q"], cwd=d, check=False, capture_output=True)
+        subprocess.run(["git", "init", "-q"], cwd=d, check=False, capture_output=True, stdin=subprocess.DEVNULL)  # WinError 6
         before = len(sa.git_failures())
         out = sa._git_run(d, "diff", "--name-only")
         assert isinstance(out, str)
@@ -74,7 +74,7 @@ def test_success_empty_is_not_failure():
 def test_failure_and_empty_are_distinguishable():
     """核心：失败 与 空输出 必须可区分（这是整个修复的意义）。"""
     with _isolated_dir() as d:
-        subprocess.run(["git", "init", "-q"], cwd=d, check=False, capture_output=True)
+        subprocess.run(["git", "init", "-q"], cwd=d, check=False, capture_output=True, stdin=subprocess.DEVNULL)  # WinError 6
         empty_out = sa._git_run(d, "diff", "--name-only")
         failed = False
         try:
@@ -172,6 +172,7 @@ def test_git_success_empty_is_not_marked_failed(tmp_path, monkeypatch):
     _isolate_metrics(tmp_path, monkeypatch)
     root = _mkrepo(tmp_path)
     subprocess.run(["git", "init", "-q"], cwd=str(root), check=False,
+                       stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
                    capture_output=True)
 
     monkeypatch.setattr(sa, "_GIT_FAILURES", [])
@@ -264,6 +265,7 @@ def test_git_failures_do_not_leak_across_rounds(tmp_path, monkeypatch):
     # 第二轮：**git 正常**（不失败）—— 上一轮的失败不得污染它
     root2 = _mkrepo(tmp_path / "r2")
     subprocess.run(["git", "init", "-q"], cwd=str(root2), check=False,
+                       stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
                    capture_output=True)
     monkeypatch.undo()  # 恢复真实的 _git_run
     monkeypatch.setattr(sa, "_GIT_FAILURES", sa._GIT_FAILURES)

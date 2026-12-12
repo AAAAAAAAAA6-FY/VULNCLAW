@@ -4,11 +4,11 @@
 > 三方：A 引擎类定义（`engines/*.py`）｜ B 导出（`engines/__init__.py`）｜ C 任务池（`phases_taskgen.py`）。
 > 注意：这里是静态注册矩阵；继承得到的名称、模块常量名称或动态注册可能不在 静态表中。运行时实际发现/实例化数量以扫描报告的 `engine_inventory` 为准。
 
-引擎总数：**101**
+引擎总数：**104**
 
 | 状态 | 数量 | 含义 |
 |---|---|---|
-| OK（已接入注册/调度链路） | 101 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
+| OK（已接入注册/调度链路） | 104 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
 | 两处均缺（需确认是否跑得到） | 0 | 既未导出也未入任何池（连 `_known_unscheduled` 都没声明）→**扫描时根本跑不到** |
 
 ## 明细
@@ -85,9 +85,11 @@
 | `race_condition` | http_engines.py | RaceConditionEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `rate_limit` | logic_leak_engines_2.py | RateLimitEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `re_static` | re_static_engine.py | REStaticEngine | 是 | 是 | 否 | 是（故意不调度） | OK（已接入注册/调度链路） |
+| `redis_unauth` | redis_probe_engine.py | RedisUnauthEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `request_smuggling` | auxiliary_engines.py | RequestSmugglingEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `rfi` | web_injection_engines.py | RFIEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
-| `schema_fuzz` | api_security_engines.py | SchemaFuzzEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
+| `schema_fuzz` | api_security_engines.py | SchemaFuzzEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `second_order_injection` | second_order_injection_engines.py | SecondOrderInjectionEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `security_headers` | http_engines.py | SecurityHeadersEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `sequence_chain` | sequence_engines.py | SequenceChainEngine | 是 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `session` | auth_token_engines.py | SessionEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
@@ -102,6 +104,7 @@
 | `ssrf` | net_ssrf_engines.py | SSRFEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `ssti` | web_injection_engines.py | SSTIEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `state_chain` | state_chain.py | StateChainEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `stored_param_chain` | stored_param_chain_engines.py | StoredParamChainEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `stored_tracker` | stored_tracker.py | StoredPayloadTrackerEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `struts2_ognl` | framework_zero_day_engines.py | Struts2OGNLEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `subdomain_takeover` | subdomain_takeover.py | SubdomainTakeoverEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |

@@ -297,5 +297,60 @@ def test_partial_snapshot_writes_and_stops_after_full_landed(tmp_path, monkeypat
         _mod._ACTIVE_ORCHESTRATOR = old
 
 
+def test_snapshot_funnel_ledger_states():
+    """partial 账本快照：无活跃/无账本 → None；活跃有账本 → 含 partial_snapshot 标记。"""
+    from vulnclaw.ai.orchestration import orchestrator as _mod
+    old = _mod._ACTIVE_ORCHESTRATOR
+    try:
+        _mod._ACTIVE_ORCHESTRATOR = None
+        assert _mod.snapshot_funnel_ledger() is None
+        f = types.SimpleNamespace()
+        f.target = "http://t"
+        f._funnel = {"engine_hits": 5, "dropped": {"dedup_seen_ut": 1}}
+        _mod._ACTIVE_ORCHESTRATOR = f
+        row = _mod.snapshot_funnel_ledger()
+        assert isinstance(row, dict)
+        assert row["engine_hits"] == 5 and row["partial_snapshot"] is True
+        assert row["dropped"] == {"dedup_seen_ut": 1}
+        f2 = types.SimpleNamespace()
+        f2.target = "http://t2"
+        f2._funnel = None
+        _mod._ACTIVE_ORCHESTRATOR = f2
+        assert _mod.snapshot_funnel_ledger() is None
+    finally:
+        _mod._ACTIVE_ORCHESTRATOR = old
+
+
+def test_partial_snapshot_appends_funnel_ledger(tmp_path, monkeypatch):
+    """SIGKILL 账本兜底（Round86）：partial 落盘顺带 append 漏斗账本行（partial_snapshot=True）。"""
+    import json as _json
+    from vulnclaw.runners import scan_runner as sr
+    from vulnclaw.ai.orchestration import orchestrator as _mod
+    monkeypatch.setattr(sr, "REPORT_DIR", tmp_path)
+    metrics_dir = tmp_path / "metrics"
+    metrics_dir.mkdir()
+    ledger = metrics_dir / "finding_funnel.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sr, "PROJECT_CACHE_DIR", tmp_path)
+    st = {"last_ts": 0.0, "full_landed": False, "target": "http://t", "registered": True}
+    monkeypatch.setattr(sr, "_partial_state", lambda: st)
+    f = types.SimpleNamespace()
+    f.target = "http://t"
+    f.findings = [{"url": "http://t/a", "type": "XSS", "parameter": "q"}]
+    f._pending_verify = []
+    f._funnel = {"engine_hits": 3, "published": 1, "dropped": {}}
+    f._pending_review = []
+    old = _mod._ACTIVE_ORCHESTRATOR
+    try:
+        _mod._ACTIVE_ORCHESTRATOR = f
+        assert sr.write_partial_snapshot("unit", force=True) is True
+        rows = [ln for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == 1, f"账本应恰有 1 行, 实际 {len(rows)}"
+        row = _json.loads(rows[0])
+        assert row["engine_hits"] == 3 and row["partial_snapshot"] is True
+        assert row["target"] == "http://t"
+    finally:
+        _mod._ACTIVE_ORCHESTRATOR = old
+
 if __name__ == "__main__":
     pytest.main([__file__, "-q", "--no-header"])

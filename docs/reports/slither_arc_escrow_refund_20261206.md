@@ -52,3 +52,27 @@ export PATH="$PWD/venv/Scripts:$PATH"
 venv/Scripts/python.exe _runtime_cache/flatten_escrow.py
 slither --json - _runtime_cache/arc_flat/RefundProtocol_flat.sol > _runtime_cache/slither_out/refund.json
 ```
+---
+
+## 核实附录（2026-12-06，官方源码证据链）
+
+### 1. 源码版本一致性 ✅
+- escrow repo master 最新提交 d5006bc4（2026-06-18，纯 CI 调整）——合约源码无后续实质更新。
+- 本地 RefundProtocol.sol vs repo master 389 行逐行零差异（14591B=字符数计量 vs 14203B=字节数，UTF-8 多字节字符所致）。
+- 结论：审计基于最新源码。
+
+### 2. unchecked-transfer 定级裁决：条件性 High → 降级为防御深度缺陷
+- 证据：FiatTokenV1.sol（circlefin/stablecoin-evm 官方 repo）逐行核实：
+  - blacklist：存储首位 bit（:42），transfer/transferFrom/approve 全部挂 notBlacklisted modifier（:126/:225/:267）→ **revert 路径**。
+  - pause：whenNotPaused modifier（:124/:224/:266）→ revert 路径。
+  - balance 不足：_transfer 内 require（:313-316）→ revert 路径。
+  - allowance 不足：transferFrom 内 require（:272-275）→ revert 路径。
+  - **USDC 全失败路径均为 revert，无 return false 静默失败**。
+- 推论：真实 USDC 下 6 处 unchecked-transfer 不会造成账实不符——revert 自动回滚整笔交易。
+  - 实际风险面收窄为：构造 _usdc 注入非标 ERC20（return false 型）时成立；RefundProtocol :70 fiatToken=IERC20(_usdc) 无类型约束，部署方决定。
+  - SafeERC20 缺失=最佳实践/防御深度缺陷（Medium 建议保留），可利用性依赖代币假设。
+- 定级修正：High（条件性）→ **Medium（防御深度，条件性可利用）**。
+
+### 3. EBPM oracle 扣押金偏差（维持待验证）
+- UMA V2 源码确认 requestPrice/setBond returns (uint256 totalBond)（实际扣押=传入额+final fee 可能不一致）。
+- 线上部署验证需 RPC（settings.onchain_rpc_url 为空），维持待验证状态。

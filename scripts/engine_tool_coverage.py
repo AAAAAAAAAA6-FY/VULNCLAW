@@ -284,6 +284,10 @@ MAP = {
     # 2026-11-24 R11：契约/IDOR 端点级引擎登记（无现成工具等价实现）
     'authz_idor': ('none', '', '授权越权双会话判定自研（需双身份会话上下文，无通用工具等价）'),
     'schema_fuzz': ('none', '', 'OpenAPI 契约驱动 fuzz 自研（无现成开源等价实现）'),
+    # 2026-12-11 R10.10：Session-A 三引擎登记（存储型链路自研，无现成工具等价）
+    'stored_param_chain': ('none', '', '存储型参数链自研（无现成开源等价实现）'),
+    'second_order_injection': ('none', '', '二次注入存储型自研（无现成开源等价实现）'),
+    'redis_unauth': ('none', '', 'Redis RESP 只读探针自研（PING/INFO/DBSIZE，无现成开源等价）'),
     # 2026-11-22 批次11 核对：模式A：未授权暴露面板模板族覆盖 docker registry / k8s API / etcd /
     # prometheus / grafana / solr / confluence，覆盖面 ≥ 引擎规则集 ⇒ 工具优先。
     # 实测明细：docker-registry（medium）/ kubernetes-pods-api（critical）/ unauth-etcd-server（high）/

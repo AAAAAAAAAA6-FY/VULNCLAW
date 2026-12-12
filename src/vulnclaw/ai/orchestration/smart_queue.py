@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from vulnclaw.ai.orchestration.bandit import ContextualBandit, key_from_task  # SP16.1
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.task_ledger import ledger_emit
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 # ============================================================
@@ -138,6 +138,28 @@ def _ledger_task_fields(task_data, priority_tier):
 _QUEUE_INSTANCE_SEQ = 0
 
 
+
+
+def waf_degraded_exempt(task_data) -> bool:
+    """Round65: WAF 降级态失败回注豁免（单一事实源）。
+
+    拦截≠引擎无用——哨兵 degraded 态下的失败是 WAF 403 拦截样本，
+    回注会把好引擎推向 dormant 误裁。complete_task 失败回注与
+    phases_executor bundle 子引擎回注（Round59）共用本判定。
+    查询异常保守返回 False（照记）。
+    """
+    try:
+        _u = str((task_data or {}).get("url") or (task_data or {}).get("target") or "")
+        if not _u:
+            return False
+        from urllib.parse import urlparse as _urlparse
+        _h = (_urlparse(_u).hostname or "").lower()
+        if not _h:
+            return False
+        from vulnclaw.core.waf_sentinel import host_status as _hs
+        return ((_hs(_h) or {}).get("state") == "degraded")
+    except Exception:  # noqa: BLE001 - 哨兵查询失败不豁免，保守照记
+        return False
 def _next_queue_uid(owner) -> str:
     """生成跨进程唯一的队列实例标识（形如 p39724_q3_1f4a2b0）。
 
@@ -206,9 +228,12 @@ class SmartTaskQueue:
     """
 
     def __init__(self, max_size: int = 10000, bandit: ContextualBandit | None = None,
-                 budget_reserve: Optional[float] = None):
+                 budget_reserve: Optional[float] = None,
+                 tech_provider: Optional[Callable[[], list]] = None):
         # SP16.1 RL decision layer: Optional context-based slot machine (default None, zero-action regression)
         self._bandit = bandit
+        # 2026-12-07 Round16：v2 键 tech 维度供给（惰性 callable，recon brief 后到也安全）。
+        self._tech_provider = tech_provider
         #     Σreserved == Σsettled + Σreleased
         self._budget_total: Optional[float] = (None if budget_reserve is None else float(budget_reserve))
         self._budget_reserved: Dict[str, float] = {}
@@ -248,7 +273,7 @@ class SmartTaskQueue:
         try:
             from vulnclaw.config.settings import settings as _st
             self._dedup_enable = bool(int(getattr(_st, "queue_dedup_enable", 1) or 0))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 去重开关读配置失败时按默认开启（fail-open），不阻塞队列构造
             pass
         self._enqueued_keys: Dict[str, str] = {}
         self._dedup_keys_cap = 200_000
@@ -405,7 +430,7 @@ class SmartTaskQueue:
             snap["dedup_enable"] = bool(self._dedup_enable)
             snap["budget_enabled"] = self._budget_total is not None
             snap["budget_total"] = self._budget_total
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 快照是诊断辅助，单字段失败不掩盖其余快照字段
             audit_suppressed()
         return snap
 
@@ -477,7 +502,7 @@ class SmartTaskQueue:
             return True
         try:
             amt = float(amount or 0.0)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 预算扣减量非法（非数值）按 0 处理，预算守卫不可因脏输入抛异常
             amt = 0.0
         if amt <= 0:
             amt = 0.0
@@ -583,6 +608,17 @@ class SmartTaskQueue:
         self._task_counter += 1
         task_id = f"task_{self._queue_uid}_{self._task_counter}_{int(time.time())}"
 
+        # Round16：v2 bandit 键的 tech 段供给——任务无 tech/tech_stack 字段时
+        # 从 provider（recon brief tech_stack）惰性取首项 setdefault。fail-soft：
+        # provider 缺失/异常不阻塞入队，键退化为全局经验（tech 段空串）。
+        if isinstance(task_data, dict) and not task_data.get("tech") and not task_data.get("tech_stack"):
+            try:
+                _techs = (self._tech_provider() if callable(self._tech_provider) else None) or []
+                if _techs:
+                    task_data["tech"] = str(_techs[0])
+            except Exception as _te:  # noqa: BLE001 - tech 供给失败按无栈入队（fail-soft），技术画像缺一维不致命
+                logger.debug(f"[queue] tech 供给失败（忽略）: {_te}")
+
         # Reserve failure (budget insufficient) ⇒ Task does not queue, marked skipped(budget_insufficient) and returns empty string.
         if self._budget_total is not None:
             _amt = 0.0
@@ -631,10 +667,15 @@ class SmartTaskQueue:
             # Otherwise, taskgen batch add_task throws an exception → All current tasks lost = some missed detection
             if self._bandit is not None:
                 try:
-                    _bk = key_from_task(task_data)
-                    if _bk and self._bandit.has_sample(_bk):
-                        _final_priority = self._bandit.adjust(priority, _bk)
-                except Exception as _be:  # noqa: BLE001
+                    _bk = key_from_task(task_data, v2=True)
+                    # Round25：family 感知调权——空 family 键聚合同前缀细分键样本，
+                    # 命中侧（family 分类键）经验回流优先级，不再被 fail 键孤立降权。
+                    if _bk:
+                        _final_priority = self._bandit.adjust_family_aware(priority, _bk)
+                        # Round39：零样本引擎探索保底——聚合零样本引擎 +1 提权（每引擎一次性，
+                        # 首个样本回注后 Thompson 自然接管，治偏科自我强化）
+                        _final_priority = min(10, _final_priority + self._bandit.exploration_boost(_bk))
+                except Exception as _be:  # noqa: BLE001 - bandit 调权失败按原始优先级入队，调度不可因学习回路故障中断
                     logger.debug(f"[bandit] 调权失败，按原始优先级入队: {_be}")
 
             # Historical garbage parameter names). Retain task after `&` entity in-place repair; discard template fragments/illegal names
@@ -665,7 +706,7 @@ class SmartTaskQueue:
             if self._dedup_enable and not is_protected_task(task_data):
                 try:
                     _dk = key_from_task(task_data) or ""
-                except Exception as _de:  # noqa: BLE001
+                except Exception as _de:  # noqa: BLE001 - 去重键计算失败按不去重处理（宁多跑不漏跑）
                     logger.debug(f"[queue] 去重键计算失败，按不去重处理: {_de}")
                     _dk = ""
                 if _dk:
@@ -718,7 +759,7 @@ class SmartTaskQueue:
                         ]
                         if not self._param_task_map[_p0]:
                             self._param_task_map.pop(_p0, None)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - param 索引清理失败只影响内存回收，入队主流程继续
                     audit_suppressed()
                 task = PrioritizedTask(
                     _final_priority, time.time(), task_id, task_data, 0, 3
@@ -1001,7 +1042,7 @@ class SmartTaskQueue:
                         ]
                         if not self._param_task_map[_p]:
                             self._param_task_map.pop(_p, None)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - param 索引清理失败只影响内存回收，完成流程继续
                     audit_suppressed()
             if success:
                 self._stats["total_success"] += 1
@@ -1021,10 +1062,15 @@ class SmartTaskQueue:
             # Audit J1: Backfill failure must not block complete_task (otherwise, the worker's cleanup path is interrupted).
             if self._bandit is not None and not success and task is not None:
                 try:
-                    _bk = key_from_task(task.task_data)
+                    _bk = key_from_task(task.task_data, v2=True)
                     if _bk:
-                        self._bandit.record(_bk, hit=False)
-                except Exception as _br:  # noqa: BLE001
+                        # Round63: WAF 降级豁免——拦截≠引擎无用。哨兵 degraded 态下的失败
+                        # 是 WAF 403 拦截样本，不是引擎能力问题；回注会把好引擎推向 dormant 误裁。
+                        if waf_degraded_exempt(task.task_data):
+                            logger.debug(f"[bandit] WAF 降级态失败豁免负样本回注: {_bk}")
+                        else:
+                            self._bandit.record(_bk, hit=False)
+                except Exception as _br:  # noqa: BLE001 - 负样本回注失败只损失一次学习样本，任务收尾不受影响
                     logger.debug(f"[bandit] 负样本回注失败（忽略）: {_br}")
 
     async def fail_all_pending(self, reason: str = "deadline", protect: bool = False) -> int:
@@ -1080,6 +1126,62 @@ class SmartTaskQueue:
                 logger.warning(f"📋 [{reason}]: {n} 个未执行任务判失败出队")
             return n
 
+    async def cull_by_engine(self, engines: set, reason: str = "engine_plan_midwave") -> int:
+        """中途换阵（2026-12-06）：把 pending 中引擎 ∈ engines 的任务批量出队入账。
+
+        与 fail_all_pending 同构（锁内遍历 _pending_tasks + 清堆 + ledger_emit），
+        但按引擎裁决而非全清：受保护任务（is_protected_task）跳过不清；
+        P0 引擎由调用方过滤，此处不做二次白名单（语义上调用方持有决策权）。
+        返回实际出队任务数。任何异常向上抛（调用方 try/except 兜底）。
+        """
+        if not engines:
+            return 0
+        async with self._lock:
+            n = 0
+            _orphan_before_clear = [
+                t for t in self._queue
+                if t.task_id != DONE_SENTINEL_TASK_ID
+                and t.task_id not in self._pending_tasks
+            ]
+            for tid in list(self._pending_tasks.keys()):
+                if tid == DONE_SENTINEL_TASK_ID:
+                    continue
+                task = self._pending_tasks[tid]
+                _eng = str((task.task_data or {}).get("engine", "") or "")
+                if _eng not in engines or is_protected_task(task.task_data):
+                    continue
+                self._failed_tasks[tid] = -1
+                self._pending_tasks.pop(tid, None)
+                self._stats["total_failed"] += 1
+                n += 1
+                ledger_emit(
+                    "dropped",
+                    task_id=tid,
+                    **_ledger_task_fields(task.task_data, task.priority),
+                    detail=self._ledger_queue_detail(reason=reason, culled_engine=_eng),
+                )
+            for _t in _orphan_before_clear:
+                ledger_emit(
+                    "dropped",
+                    task_id=_t.task_id,
+                    **_ledger_task_fields(_t.task_data, _t.priority),
+                    detail=self._ledger_queue_detail(
+                        reason="queue_rebuild_orphan", clear_reason=reason
+                    ),
+                )
+            if n:
+                self._queue = [
+                    t for t in self._queue
+                    if t.task_id == DONE_SENTINEL_TASK_ID
+                    or str((t.task_data or {}).get("engine", "") or "") not in engines
+                    or is_protected_task(t.task_data)
+                    or t.task_id in self._pending_tasks
+                ]
+                heapq.heapify(self._queue)
+                logger.warning(
+                    f"📋 [中途换阵] 按引擎批量出队: {sorted(engines)} → {n} 个任务按 {reason} 出队"
+                )
+            return n
     async def protected_pending_count(self) -> int:
         """统计 pending 中受保护动态补测任务数（SP21.2 宽限窗口判定用）。"""
         async with self._lock:

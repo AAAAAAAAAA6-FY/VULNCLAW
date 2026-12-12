@@ -217,6 +217,15 @@ def _collect_seed_endpoints(brief: dict | None, target: str) -> list[str]:
     return out
 
 
+def _sentinel_note(url: str, status, headers, text: str) -> None:
+    """WAF 哨兵喂数（playbook 直连流量不走 _read_response，这里补观测）。静默失败。"""
+    try:
+        from vulnclaw.core.waf_sentinel import note_response as _note
+        _note(url, status, dict(headers or {}), str(text or "")[:2000])
+    except Exception:  # noqa: BLE001 - 哨兵故障静默
+        pass
+
+
 async def _grab_resource_texts_async(
     target: str, timeout: int = 8, client=None
 ) -> dict[str, str]:
@@ -230,13 +239,17 @@ async def _grab_resource_texts_async(
         try:
             if client is not None:
                 async with client.get(url) as r:
-                    return (await r.text(errors="replace"))[:4000] or ""
+                    _txt = (await r.text(errors="replace"))[:4000] or ""
+                    _sentinel_note(url, r.status, r.headers, _txt)
+                    return _txt
             # 2026-11-17: shared-lane swap reverted -- playbook tests pin the
             # per-call session shape (see tests/test_playbook.py).
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=timeout), raise_for_status=False
             ) as s, s.get(url) as r:
-                return (await r.text(errors="replace"))[:4000] or ""
+                _txt = (await r.text(errors="replace"))[:4000] or ""
+                _sentinel_note(url, r.status, r.headers, _txt)
+                return _txt
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[PLAYBOOK] grab {url} failed: {exc}")
             return None

@@ -1015,6 +1015,13 @@ async def run_code_audit(args):
 
 
 
+        # Round41b：执行摘要 AI 建议增强（fail-soft）
+        try:
+            from vulnclaw.core.report_generator import ai_enhance_executive_summary as _ai_es
+            await _ai_es(report_data)
+        except Exception as _ai_es_e:  # noqa: BLE001 - AI 增强失败不阻断报告渲染
+            logger.debug(f"[ExecSummary] AI 建议增强异常（忽略）: {_ai_es_e}")
+
         generate_html_report(report_data, str(html_path))
 
 

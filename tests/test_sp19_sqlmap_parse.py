@@ -415,3 +415,50 @@ def test_run_with_status_without_logs_keeps_data_shape():
     assert status == {'executed': True, 'reason': ''}
     assert '_logs' not in data
     assert data['data']
+
+# R140: confirm 判据 V2 守卫——旧裸子串判据把 sqlmap 否定式结论当确认（R138 误报族根因）。
+class TestSqlmapConfirmJudgementV2:
+    """_line_confirms_injection 行级肯定式判据面（含 5 类扩展注入否定式）。"""
+
+    def test_negative_error_tail_not_confirmed(self):
+        from vulnclaw.deepsec.sqlmap_wrapper import _line_confirms_injection
+        assert _line_confirms_injection(
+            "[ERROR] all tested parameters do not appear to be injectable. Try to increase"
+        ) is False
+
+    def test_extension_negative_not_confirmed(self):
+        from vulnclaw.deepsec.sqlmap_wrapper import _line_confirms_injection
+        for tech in ("XPath", "HQL", "LDAP", "NoSQL", "SSTI"):
+            line = "[WARNING] no parameter appears to be injectable via %s injection (5 tested)" % tech
+            assert _line_confirms_injection(line) is False, tech
+
+    def test_does_not_seem_not_confirmed(self):
+        from vulnclaw.deepsec.sqlmap_wrapper import _line_confirms_injection
+        assert _line_confirms_injection("[WARNING] GET parameter 'q' does not seem to be injectable") is False
+
+    def test_might_not_be_injectable_not_confirmed(self):
+        from vulnclaw.deepsec.sqlmap_wrapper import _line_confirms_injection
+        assert _line_confirms_injection(
+            "[WARNING] heuristic (basic) test shows that GET parameter 'q' might not be injectable"
+        ) is False
+
+    def test_positive_vulnerable_confirmed(self):
+        from vulnclaw.deepsec.sqlmap_wrapper import _line_confirms_injection
+        assert _line_confirms_injection("[INFO] GET parameter 'q' is vulnerable. Do you want to keep testing") is True
+
+    def test_positive_injectable_confirmed(self):
+        from vulnclaw.deepsec.sqlmap_wrapper import _line_confirms_injection
+        assert _line_confirms_injection("[INFO] GET parameter 'q' is injectable") is True
+
+    def test_injection_point_summary_confirmed(self):
+        from vulnclaw.deepsec.sqlmap_wrapper import _line_confirms_injection
+        assert _line_confirms_injection(
+            "sqlmap identified the following injection point(s) with 1 HTTP(s) request(s)"
+        ) is True
+
+    def test_confirm_still_a_method(self):
+        """类结构守卫: confirm 必须是 SQLMapWrapper 方法（R140 插函数曾终止类定义）。"""
+        import inspect
+        from vulnclaw.deepsec.sqlmap_wrapper import SQLMapWrapper
+        assert inspect.isfunction(SQLMapWrapper.confirm)
+        assert "self" in inspect.signature(SQLMapWrapper.confirm).parameters

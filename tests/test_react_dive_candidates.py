@@ -24,7 +24,6 @@ import pytest
 
 import vulnclaw.ai.orchestration.phases.phases_executor as pe
 
-logging.disable(logging.INFO)
 
 
 class _Orch:

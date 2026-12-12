@@ -26,7 +26,7 @@ import pytest
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "engines"
 
 # 已完成 emitter 迁移的文件（必须保持零 findings.append）。
-MIGRATED_FILES = ("http_engines.py",)
+MIGRATED_FILES = ("http_engines.py", "stored_param_chain_engines.py", "second_order_injection_engines.py")
 
 # 迁移账本：尚未迁移的文件及其 AST 口径存量 findings.append 数（2026-11-02 快照，
 # 由 _runtime_cache/tmp/gen_whitelist.py 生成）。逐批迁移后从此处删除对应条目。
@@ -36,13 +36,13 @@ NOT_YET_MIGRATED: dict[str, int] = {
     "api_version.py": 2,
     "auth_credential_engines.py": 3,
     "auth_idor_engines.py": 3,
-    "auth_token_engines.py": 18,
+    "auth_token_engines.py": 19,  # 2026-12-07 复核：HEAD 存量发射点 19（快照滞后同步，防增长锚点）
     "auxiliary_engines.py": 11,
     "business_logic_engine.py": 1,
     "container_engines.py": 2,
     "deep_chimera.py": 1,
     "dependency_manifest_engine.py": 3,
-    "deserialization.py": 3,
+    "deserialization.py": 5,  # 2026-12-07 复核：HEAD 存量发射点 5（快照滞后同步）
     "dom_clobbering.py": 2,
     "dotnet_deserialization.py": 2,
     "framework_zero_day_engines.py": 1,
@@ -50,7 +50,7 @@ NOT_YET_MIGRATED: dict[str, int] = {
     "http_advanced_engines.py": 3,
     "iac_misconfig_engine.py": 1,
     "input_business_engines.py": 19,
-    "input_content_engines.py": 20,
+    "input_content_engines.py": 21,  # 2026-12-07 复核：HEAD 存量发射点 21（快照滞后同步）
     "input_header_engines.py": 3,
     "leak_logic_engines.py": 6,
     "llm_security_engines.py": 3,

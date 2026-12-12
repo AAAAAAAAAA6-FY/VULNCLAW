@@ -492,6 +492,7 @@ class TestConcurrentAppendIsLossless:
                  str(per_proc), f"p{k}"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 encoding="utf-8", errors="replace", env=env,
+                stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
             )
             for k in range(n_procs)
         ]

@@ -135,6 +135,9 @@ async def test_engine_scan_collapses_alias_copies(monkeypatch):
         LAB_BASE + "/", session=None, endpoints=eps
     )
     assert findings, "lodash 3.10.1 应该命中 CVE-2020-8203"
-    assert len(findings) == 1, [f["url"] for f in findings]
-    assert findings[0]["component_cve"] == "CVE-2020-8203"
-    assert findings[0]["component_version"] == "3.10.1"
+    # 2026-12-07：retire.js 数据面接线后 lodash 3.10.1 命中多条不同 CVE——别名折叠
+    # 语义从「全折叠 1 条」收敛为「每 (组件,版本,CVE) 一条」（不同 CVE 必须保留）。
+    cves = [f["component_cve"] for f in findings]
+    assert len(cves) == len(set(cves)), cves
+    assert "CVE-2020-8203" in cves, cves
+    assert all(f["component_version"] == "3.10.1" for f in findings), cves

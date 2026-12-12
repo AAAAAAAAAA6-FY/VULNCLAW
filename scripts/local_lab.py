@@ -653,6 +653,16 @@ class H(BaseHTTPRequestHandler):
         if p == '/upload':
             self._send(200, '<html><body><h1>Upload Point</h1><form method="post" enctype="multipart/form-data"><input type="file" name="file"><button>Upload</button></form></body></html>')
             return
+        if p == '/__lab_gt__':
+            # 2026-12-09 对账守卫入口：目标自描述真值（扫描器免拉取 ground-truth 源）。
+            payload = dict(EXPECTED_FINDINGS)
+            payload["endpoints"] = {
+                k: v for k, v in EXPECTED_FINDINGS.get("endpoints", {}).items()
+                if not str(k).startswith("/ (OPTIONS")
+            }
+            self._send(200, json.dumps(payload, ensure_ascii=False),
+                       ctype='application/json')
+            return
         if p == '/__baseline__':
             self._send(200, json.dumps(EXPECTED_FINDINGS, ensure_ascii=False, indent=2),
                        ctype='application/json')
@@ -1304,7 +1314,7 @@ def _start_udp_dns_fixture(host='127.0.0.1', port=8053):
     _t.start()
     print('LAB_UDP_DNS on 127.0.0.1:8053', flush=True)
 if __name__ == '__main__':
-    print('LOCAL_LAB on 127.0.0.1:8090', flush=True)
+    print('LOCAL_LAB on 127.0.0.1:' + str(os.environ.get('VULNCLAW_LAB_PORT') or 8090), flush=True)
     _start_udp_dns_fixture()
     # 2026-11-23：Windows 下 SO_REUSEADDR 允许同端口重复绑定 ⇒ 多实例静默叠加
     # （本轮实测叠了 3 个，请求打到哪一代代码全凭运气）。禁用复用 ⇒ 第二实例直接报错，
@@ -1314,4 +1324,4 @@ if __name__ == '__main__':
     class _LabServer(ThreadingHTTPServer):
         allow_reuse_address = False
 
-    _LabServer(('127.0.0.1', 8090), H).serve_forever()
+    _LabServer(('127.0.0.1', int(os.environ.get('VULNCLAW_LAB_PORT') or 8090)), H).serve_forever()

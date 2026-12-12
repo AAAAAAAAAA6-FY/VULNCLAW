@@ -110,7 +110,10 @@ def _run_scan(routes, path):
 
         return asyncio.run(_go())
     finally:
-        DependencyManifestEngine._resolve_osv_binary = _orig_resolve
+        # 2026-12-11 R10.11：恢复必须包回 staticmethod——_orig_resolve 取出时是
+        # 底层裸函数（staticmethod 属性访问解包），裸赋回会让 self._resolve_osv_binary()
+        # 多传 self ⇒ TypeError ⇒ 后续依赖该引擎的套件全量序 5F（finding_type）。
+        DependencyManifestEngine._resolve_osv_binary = staticmethod(_orig_resolve)
         _stop(srv)
 
 
@@ -239,7 +242,8 @@ def _run_scan_with_osv(routes, path, fake_run_tool=None, resolve=None):
                     return await eng.scan(base + path, session=session)
             return asyncio.run(_go())
         finally:
-            DependencyManifestEngine._resolve_osv_binary = _orig_resolve
+            # 2026-12-11 R10.11：恢复包回 staticmethod（同 _run_scan 注释）。
+            DependencyManifestEngine._resolve_osv_binary = staticmethod(_orig_resolve)
             _tr.run_tool = _orig_run_tool
     finally:
         _stop(srv)

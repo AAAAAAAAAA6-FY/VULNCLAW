@@ -142,3 +142,93 @@ class Test429Split:
         models = resolve_model_aliases(["glm-4.7", "ok-model"])
         models = [m for m in models if m not in LLMClient._blocked_models]
         assert models == ["ok-model"]
+
+
+class TestNon429QuotaBlacklistReachable:
+    """2026-12-08 守卫: 非 429 分支（402 等）的 quota 黑名单必须是活代码。
+
+    旧实现 raise RuntimeError(f"API error ...") 先行，quota 判定块永远不可达
+    （dead code）——402/非429 余额错误的模型每轮都被重试。修复后判定提到
+    raise 之前。静态锁死调用顺序。"""
+
+    def test_quota_blacklist_precedes_api_error_raise(self):
+        src = open("src/vulnclaw/ai/core.py", encoding="utf-8").read()
+        i_judge = src.find("if (resp.status == 402) or _is_quota_error_body(error_text):")
+        i_raise = src.find('raise RuntimeError(f"API error {resp.status}')
+        assert i_judge != -1, "quota 判定块丢失"
+        assert i_raise != -1, "API error raise 丢失"
+        assert i_judge < i_raise, "quota 判定必须在 API error raise 之前（防 dead code 回归）"
+        assert "_perm_quota" not in src, "旧 dead 块残余 _perm_quota 必须清除"
+
+
+class TestAskLoopSingleModelDegradation:
+    """2026-12-08 Round134 守卫: ask 循环单模型降级健康度。
+
+    行为探针定案: 场景A BLOCKED=[] 曾误判为 quota 黑名单未触发疑点，
+    实际是循环短路语义（存活模型在列表首位先成功 return，后续模型
+    不再尝试）——异常分类链 :963-981 完全健康。此守卫锁死三个行为:
+    ① quota 异常进类级黑名单（模型降级跨调用持久）
+    ② 唯一模型瞬时限流退避可控（1+extra_rounds 次调用后 raise，不死循环）
+    ③ 全黑名单 fail-fast（「没有可用的模型」语义）
+    """
+
+    def _mk_client(self, models):
+        c = LLMClient.__new__(LLMClient)
+        c.api_key = "fake-key"
+        c.models = list(models)
+        c._failover = None
+        c.budget = type("B", (), {"is_degraded": lambda s: False,
+                                  "degraded_streaks": lambda s: 0})()
+        return c
+
+    @pytest.mark.asyncio
+    async def test_quota_error_adds_model_to_blocklist(self, monkeypatch):
+        """quota exhausted 异常必须把模型加入类级黑名单（不退避）。"""
+        LLMClient._blocked_models.clear()
+        c = self._mk_client(["glm-5.3-flash", "glm-4-flash"])
+        async def fake_once(*args, **kw):
+            model = kw.get("model") or (args[1] if len(args) > 1 else "")
+            if "glm-5.3-flash" in str(model):
+                raise RuntimeError("quota exhausted: code=1113")
+            return "AI_OK_RESULT"
+        monkeypatch.setattr(LLMClient, "_call_model_once", fake_once)
+        r = await c.ask("hello", usage_site="guard:r134a")
+        assert r == "AI_OK_RESULT"
+        assert "glm-5.3-flash" in LLMClient._blocked_models, \
+            "quota 异常必须加入黑名单"
+        LLMClient._blocked_models.clear()
+
+    @pytest.mark.asyncio
+    async def test_sole_model_rate_limit_backoff_bounded(self, monkeypatch):
+        """唯一存活模型连续 429：退避重试有界（1+extra_rounds 次），不死循环。"""
+        LLMClient._blocked_models.clear()
+        c = self._mk_client(["glm-4-flash"])
+        calls = []
+        async def fake_429(*args, **kw):
+            calls.append(1)
+            raise RuntimeError("HTTP 429 RateLimit hit")
+        monkeypatch.setattr(LLMClient, "_call_model_once", fake_429)
+        from vulnclaw.core.settings import settings as _settings
+        monkeypatch.setattr(_settings, "llm_retry_rounds", 2)
+        monkeypatch.setattr(_settings, "llm_backoff_base", 0.0)
+        async def _fast_sleep(_):
+            return None
+        monkeypatch.setattr("vulnclaw.ai.core.asyncio.sleep", _fast_sleep)
+        with pytest.raises(RuntimeError, match="所有模型调用均失败"):
+            await c.ask("hello", usage_site="guard:r134b")
+        assert len(calls) == 3, f"期望 1+extra_rounds=3 次调用, 实得 {len(calls)}"
+        assert "glm-4-flash" not in LLMClient._blocked_models, "限流不得拉黑"
+        LLMClient._blocked_models.clear()
+
+    @pytest.mark.asyncio
+    async def test_all_blocked_models_fail_fast(self, monkeypatch):
+        """全黑名单时 ask 必须 fail-fast 而非发请求。"""
+        LLMClient._blocked_models.clear()
+        LLMClient._blocked_models.update(["glm-4-flash", "glm-5.3-flash"])
+        c = self._mk_client(["glm-4-flash", "glm-5.3-flash"])
+        async def boom(*a, **kw):
+            raise AssertionError("全黑名单时不得发起任何调用")
+        monkeypatch.setattr(LLMClient, "_call_model_with_reasoning_retry", boom)
+        with pytest.raises(RuntimeError, match="没有可用的模型"):
+            await c.ask("hello", usage_site="guard:r134c")
+        LLMClient._blocked_models.clear()

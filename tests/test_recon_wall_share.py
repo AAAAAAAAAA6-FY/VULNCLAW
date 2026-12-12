@@ -61,3 +61,69 @@ def test_taskgen_share_unchanged_and_other_phases_unbounded():
     assert "_recon_wall_share(_total)" in text, "recon 份额必须走缩放函数，不能写死 0.40"
     assert "elif name == \"taskgen\":" in text and "_share = 0.15" in text
     assert "{\"recon\": 0.40" not in text, "旧的固定 40% 字面量不得残留"
+
+# ---------------------------------------------------------------------------
+# 2026-12-08（R132 破案）：超短档墙钟预算挤兑链——recon 21s 被 SH17.1 掐死 ⇒
+# sqli/xss/lfi 全零（R132 实证）；以及 clamp=0 被预置静态 floor 绕过（R130 recon
+# 51s 漏网）。三守卫锁死。
+
+
+def test_ultra_short_wall_share_boosted():
+    assert _f(150) == pytest.approx(0.40), "超短档(<300s) recon 份额必须 0.40"
+    assert _f(100) == pytest.approx(0.40)
+    assert _f(299) == pytest.approx(0.40)
+    assert _f(300) == pytest.approx(0.22), "300s 整档维持 0.22 不回归"
+
+
+def test_ultra_short_wall_tail_reserve_scales_down():
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    hit = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and getattr(node.test, "lineno", 0) > 0:
+            seg = ast.get_source_segment(src.read_text(encoding="utf-8"), node) or ""
+            if "_wall_total < 300.0" in seg and "max(30.0, _wall_total * 0.2)" in seg:
+                hit = True
+    assert hit, "超短档收尾预留分支缺失: 0 < _wall_total < 300 ⇒ max(30, total*0.2)"
+
+
+def test_clamp_zero_clears_preset_budget_and_skips():
+    import asyncio
+    import time
+    import types
+
+    from vulnclaw.ai.orchestration import orchestrator as M
+
+    class FakeOrch:
+        def __init__(self):
+            self._wall_deadline_ts = time.time() + 10.0
+            self._wall_report_reserve_s = 120.0
+            self._wall_tail_s = 120.0
+            self._wall_total_s = 100.0
+            self._phase_budgets = {"recon": 900}
+            self._phase_timeouts_hit = []
+            self._pending_review = []
+            self._budget_epoch_ts = time.time()
+            self.targets = ["t"]
+            self.findings = []
+
+        def _recompute_phase_budget(self, name):
+            return 900.0
+
+        def _pending_review_add(self, **kw):
+            self._pending_review.append(kw)
+
+    orch = FakeOrch()
+    ran = {"recon": False}
+
+    async def fake_recon():
+        ran["recon"] = True
+        await asyncio.sleep(0.01)
+
+    asyncio.run(M.V100Orchestrator._run_phase_timeboxed(orch, "recon", fake_recon()))
+    assert not ran["recon"], "clamp=0 时阶段不得执行（R130 recon 漏网回归）"
+    assert orch._phase_budgets["recon"] == 0, "预置 floor 必须被墙钟判死清零"
+    assert orch._pending_review and orch._pending_review[0]["reason"] == "global_wall_clock"

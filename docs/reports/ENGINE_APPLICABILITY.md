@@ -75,9 +75,11 @@
 | race_condition | RaceConditionEngine | vulnclaw.engines.http_engines | UNVERIFIED |  |
 | rate_limit | RateLimitEngine | vulnclaw.engines.logic_leak_engines_2 | 登录接口爆破/速率限制缺失检测（非破坏性：仅用随机不存在的账号） |  |
 | re_static | REStaticEngine | vulnclaw.engines.re_static_engine | Extract lightweight, evidence-bearing metadata from a local artifact. |  |
+| redis_unauth | RedisUnauthEngine | vulnclaw.engines.redis_probe_engine | 未授权 Redis 只读探针：PING+INFO+DBSIZE+CONFIG GET databases。 |  |
 | request_smuggling | RequestSmugglingEngine | vulnclaw.engines.auxiliary_engines | UNVERIFIED |  |
 | rfi | RFIEngine | vulnclaw.engines.web_injection_engines | 1. 注入指向不存在域名的远程 URL，若后端尝试解析/包含远程资源， |  |
 | schema_fuzz | SchemaFuzzEngine | vulnclaw.engines.api_security_engines | 契约驱动模糊测试（2026-11-23，盘点「契约驱动测试 1 周」的首批闭环）。 |  |
+| second_order_injection | SecondOrderInjectionEngine | vulnclaw.engines.second_order_injection_engines | Second-order injection (write now, oracle fires on readback path) |  |
 | security_headers | SecurityHeadersEngine | vulnclaw.engines.http_engines | UNVERIFIED |  |
 | sequence_chain | SequenceChainEngine | vulnclaw.engines.sequence_engines | 多步序列 / 并发竞态漏洞引擎 v1.0（不进通用调度池，编排按预算调用） |  |
 | session | SessionEngine | vulnclaw.engines.auth_token_engines | UNVERIFIED |  |
@@ -92,6 +94,7 @@
 | ssrf | SSRFEngine | vulnclaw.engines.net_ssrf_engines | 2026-09-15 评审补录） - can_detect: HTTP/HTTPS 内网 IP/段回连（127.0.0.1、10/172/192 段、IPv6）、file:// 本地文件读取、云元数据 | 服务端不出网且无任何回显时无法确认（OOB 无效）；加密/不可解包的 HTTPS 链路中回连特征不可见；WAF 拦截使注入参数不生效；非参数级上下文（纯 GET |
 | ssti | SSTIEngine | vulnclaw.engines.web_injection_engines | 2026-09-15 评审补录） - can_detect: 依赖 L0 反射门禁确认参数值到达模板渲染层后，L1/L2 盲打 payload 匹配、L3 升级 RCE 实锤（注入确认或已暴露引擎签名 | 参数值无回显（L0 反射门禁失败）则直接跳过；纯前端客户端模板注入；自定义模板引擎不在签名覆盖内；加密/压缩响应掩盖特征。 |
 | state_chain | StateChainEngine | vulnclaw.engines.state_chain | UNVERIFIED |  |
+| stored_param_chain | StoredParamChainEngine | vulnclaw.engines.stored_param_chain_engines | GET-param stored->readback chain (write+readback pairing, marker reflection) |  |
 | stored_tracker | StoredPayloadTrackerEngine | vulnclaw.engines.stored_tracker | 存储型漏洞追踪（注入标记 → 定位消费端点 → 回读检测未转义/报错 → 二次标记验证） |  |
 | struts2_ognl | Struts2OGNLEngine | vulnclaw.engines.framework_zero_day_engines | Struts2 OGNL 表达式注入（数学运算回显水印 + 报错指纹） |  |
 | subdomain_takeover | SubdomainTakeoverEngine | vulnclaw.engines.subdomain_takeover | 每个指纹 = (服务名, 响应特征正则, 处置建议)。正则**必须足够具体**： |  |

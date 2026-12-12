@@ -101,7 +101,7 @@ class FindingEvidenceMixin:
 
             base, _, query = url.partition("?")
             return build_attack_url(base, param, payload, query)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 攻击 URL 构造失败回退原 URL（时间基准仍可运行）
             return url
 
 
@@ -112,7 +112,7 @@ class FindingEvidenceMixin:
             if self.session is not None and getattr(self.session, "cookies", None):
                 for k, v in self.session.cookies.items():
                     cookies.setdefault(str(k), str(v))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 会话 cookie 提取失败只影响复放凭证，取证主流程继续
             audit_suppressed()
         return "; ".join(f"{k}={v}" for k, v in cookies.items())
 

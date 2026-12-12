@@ -134,6 +134,53 @@ REASONS: Dict[str, tuple] = {
         "按 tool_directory.yaml 声明并安装/修复该工具（或换等效工具），"
         "确认 tool_available 通过后重跑同参数验证；修复前不得把该端点当作已验证。",
     ),
+    "ai_unavailable_static": (
+        "LLM 连续失败，verify 已降级为静态判定（fail_streak 达限）",
+        "恢复 LLM 端点/额度后重跑 verify（同候选集）；恢复前不得把静态判定当作已确认。",
+    ),
+    "ai_unavailable_for_round": (
+        "AI 熔断触发，本轮降级能力已记账（LLM 连续失败达限）",
+        "恢复 LLM 端点/额度后重跑受影响阶段；熔断详情看 [AI 熔断] 日志与 extra 计数。",
+    ),
+    "phase_error": (
+        "执行阶段异常终止，产出可能不完整（不是‘没漏洞’）",
+        "按 extra.phase 定位异常，修复或重跑该阶段；阶段覆盖缺口如实记账。",
+    ),
+    "idor_four_leg_incomplete": (
+        "IDOR 四腿证据不完整（增/查/改/删 未闭环）",
+        "补齐缺失腿的授权验证；四腿闭环前不得升级为确认漏洞。",
+    ),
+    "chain_dry_run_only": (
+        "链式规划仅干跑闭合（谓词回放，非漏洞证据）",
+        "由验证层实跑确认或人工复核后才可升级为 finding；干跑闭合本身是计划不是证据。",
+    ),
+    "chain_executed_unproven": (
+        "链式规划真执行但未 proven（执行过 ≠ 证明成立）",
+        "由验证层确认或人工复核后升级；未 proven 的链不得直接入报告。",
+    ),
+    "global_wall_clock": (
+        "全局墙钟到点，该阶段整体未执行（不是没漏洞）",
+        "单独重跑该阶段（提高档位墙钟或 PROFILE_* 预算），或缩小目标面后再扫；未跑阶段的覆盖缺口如实记账。",
+    ),
+    "oob_unconfirmed": (
+        "OOB 盲打命中但回调未确认（引擎侧有原生命中，外呼证据未闭环）",
+        "对同一参数重发 payload 并对 DNSLog/Interactsh 做 ≥120s 长轮询；确认目标 egress 是否阻断；"
+        "无回调前不得按已确认漏洞处理。",
+    ),
+    "agent_claim_uncontracted": (
+        "副 agent 提交的 claim 未被契约收编（被拒收，转人工复核）",
+        "对照 extra.reject_reason 与任务契约核对 claim 语义；确属误拒则人工收录，否则按 wontfix 关闭。",
+    ),
+    "agent_hypothesis": (
+        "agent 提出的漏洞假设（未验证，mcp_agent 假设台账收敛进待复核）",
+        "按 extra.rationale 与 hypothesis_id 溯源假设依据；用对应引擎定向验证或人工确认，"
+        "拿到实锤前不得按已确认漏洞处理。",
+    ),
+    "agent_feedback": (
+        "副 agent 上报的扫描器缺陷反馈（kind 细分见条目 extra.kind）",
+        "按 extra.kind（engine_miss/false_positive/judge_too_wide/missing_capability）分派给对应引擎负责人复核；"
+        "确属引擎缺陷则提修复任务，误报则关闭。",
+    ),
     # 拒收桶本身也登记：to_markdown 分组标题与"建议动作"对拒收条目可读，
     # 不再回落成机器 token；逐条原 token 由 build_entry 无损回填进 hint/reason_cn。
     "__invalid_reason__": (
@@ -148,10 +195,24 @@ REASONS: Dict[str, tuple] = {
 # 未登记值一律归入该桶（不抛异常——模块红线），hint 给出登记指引。
 _INVALID_REASON = "__invalid_reason__"
 
+# 动态前缀 reason（2026-12-08 · R100）：deep_dive.record_feedback 以 "agent_feedback:<kind>"
+# 动态发射（FEEDBACK_KINDS 白名单受限），前缀匹配静态词条 agent_feedback，
+# kind 细分保留在 reason 原文与 extra.kind 供分派复核。
+_DYNAMIC_REASON_PREFIXES = ("agent_feedback:",)
+
+
+def _resolve_reason(reason: str) -> str:
+    """动态前缀 reason → 静态词条 key（未命中前缀则原样返回）。"""
+    _r = str(reason or "")
+    for _pre in _DYNAMIC_REASON_PREFIXES:
+        if _r.startswith(_pre):
+            return _pre[:-1]
+    return _r
+
 
 def reason_cn(reason: str) -> str:
     try:
-        return str(REASONS.get(str(reason), ("", ""))[0]) or str(reason)
+        return str(REASONS.get(_resolve_reason(str(reason)), ("", ""))[0]) or str(reason)
     except Exception:  # noqa: BLE001
         return str(reason)
 
@@ -162,10 +223,50 @@ def _hint_for(reason: str, custom: str = "") -> str:
     if custom:
         return str(custom)
     try:
-        return str(REASONS.get(str(reason), ("", ""))[1])
+        return str(REASONS.get(_resolve_reason(str(reason)), ("", ""))[1])
     except Exception:  # noqa: BLE001
         return ""
 
+
+# 2026-12-08（Round108）：硬证据键单一权威——引擎/网关打到 finding 上的实锤确认字段。
+# final_review_gate（phases_verify._apply_final_review_gate）用它豁免降级；
+# build_entry 用它把实锤字段带进台账条目（此前 15 对字段映射不含 proof 键，
+# 带实锤的 finding 进 pending_review 后证据蒸发，人工复核看不到）。两处共用，防漂移。
+# 2026-12-08（Round118）：并入 8 个引擎级 *_verified/*_confirmed 实锤键——
+# 全部有双权威背书（core/models.py _REPRO_SIGNAL_KEYS + engines/base.py _ECHO_VERIFIED_FLAGS /
+# phases_verify.py:191 消费点），写入点盘点：
+#   lfi_verified=web_file_engines.py:530；ab_verified=web_injection_engines.py:1368/1405/1493/1514；
+#   reflection_verified=web_injection_engines.py:1494；time_verified=web_injection_engines.py:1873/1967；
+#   context_verified=web_injection_engines.py:2805；digit_skeleton_verified=web_injection_engines.py:1370；
+#   upload_verified=input_content_engines.py:432；rce_confirmed=web_injection_engines.py:2718/3031+exploit_chain.py:482。
+HARD_PROOF_KEYS = (
+    # 2026-12-08（Round110 盘点定案）：10 键写入点分布——
+    #   cross_confirmed=orchestrator_findings.py:203；cross_tool_confirmed=cross_verify.py:105；
+    #   exploited=phases_verify.py:2637+form_post_engines.py:554；oob_confirmed=orchestrator.py:1871+oob_channel.py:977；
+    #   technical_confirmed=phases_executor.py:3740；browser_verified=web_xss_engines.py:443；
+    #   differential_confirmed=exploit_verify.py:558（布尔表达式）；probe_confirmed=verification_gateway.py:437（布尔变量）；
+    #   deser_confirmed=deserialization.py:429。
+    # oob_callback 无布尔写入点（全库仅读取侧白名单/证据分类消费），为外部 tool/导入
+    # finding 的兼容保留键——build_entry「有值才落」语义下死键无害，勿删。
+    "cross_confirmed", "cross_tool_confirmed", "exploited", "oob_confirmed",
+    "oob_callback", "technical_confirmed", "browser_verified",
+    "differential_confirmed", "probe_confirmed", "deser_confirmed",
+    # 2026-12-08（Round118）：引擎级实锤键（见上方写入点盘点）。
+    # 2026-12-08（Round119）：守卫交集聚合（_REPRO_SIGNAL_KEYS ∪ _ECHO_VERIFIED_FLAGS）揪出
+    # exploit_verified（phases_executor.py:3700 sqlmap 提取实锤，result=finding 本体）补入。
+    "lfi_verified", "ab_verified", "reflection_verified", "time_verified",
+    "context_verified", "digit_skeleton_verified", "upload_verified",
+    "rce_confirmed", "exploit_verified",
+    # 2026-12-08（Round119 续）：交集守卫再揪两键——exploit_verified 后继续暴露：
+    # sql_error_phrases（列表型证据，非空即复现实锤，models.py 注释背书）+ time_based
+    # （base.py _ECHO_VERIFIED_FLAGS 时延实锤布尔）。
+    "sql_error_phrases", "time_based",
+    # calc_verified（Round119 续：web_injection_engines.py:2784/2791/2814/2818 计算型盲注实锤）。
+    # exploit_reproduced（Round120 激活：phases_executor.py:3703 sqlmap 提取成功即复现，
+    # 原全库零写入点幽灵键已补写入点）；revalidated 为 chain_verifier_plan 的 vexec
+    # 计数器（非 finding 布尔）——守卫差集断言显式排除，不并入。
+    "calc_verified", "exploit_reproduced",
+)
 
 def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
                 hint: str = "", extra: Optional[Dict] = None,
@@ -187,7 +288,7 @@ def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
     # （模块红线），且**原 token 无损保留**（reason_cn/hint 走拒收专用文案 +
     # 原 token 进 hint，供复核 AI 追溯与后续补登记），绝不静默放行成盲数据。
     _reason_text = str(reason or "")
-    _reason_key = _reason_text if _reason_text in REASONS else _INVALID_REASON
+    _reason_key = _resolve_reason(_reason_text) if _resolve_reason(_reason_text) in REASONS else _INVALID_REASON
     _reason_cn_text = reason_cn(_reason_key)
     if _reason_key == _INVALID_REASON and _reason_text:
         # 无损拒收：原 token 回填人读字段（"拒收："前缀），并进 hint 供追溯。
@@ -197,11 +298,18 @@ def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
     entry: Dict[str, Any] = {
         "review_id": review_id or "",
         "kind": str(kind or "finding"),
+        # 2026-12-08（Round129）：动态前缀 reason（agent_feedback:<kind> 等）在白名单
+        # 校验时归一成静态词条 key，细分丢失会让「分派复核」断链——原 token 无损
+        # 落 reason_raw（纯加性键，老调用方零改动）。
         "reason": _reason_key,
         "reason_cn": _reason_cn_text,
         "hint": _hint_for(_reason_key, hint),
         "status": STATUS_OPEN,
     }
+    if _reason_text and _reason_key != _reason_text and _reason_key != _INVALID_REASON:
+        # Round129：动态前缀 reason 的原 token（agent_feedback:engine_miss 等）
+        # 无损保真——kind 细分可追溯，分派复核不断链。
+        entry["reason_raw"] = _reason_text
     for src, dst in (("url", "url"), ("parameter", "parameter"), ("payload", "payload"),
                      ("method", "method"), ("type", "type"), ("source", "source"),
                      ("engine", "engine"), ("severity", "severity_claimed"),
@@ -212,6 +320,12 @@ def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
         v = f.get(src)
         if v not in (None, "", [], {}):
             entry[dst] = v if not isinstance(v, (dict, list)) else str(v)[:400]
+    # 2026-12-08（Round108）：硬证据键随条目落盘——实锤确认字段保真进台账，
+    # 人工复核/AI 复核能直接看到 probe/deser/differential 等实锤标记。
+    for _pk in HARD_PROOF_KEYS:
+        _pv = f.get(_pk)
+        if _pv not in (None, "", [], {}, False):
+            entry[_pk] = _pv
     if extra:
         try:
             entry["extra"] = {str(k): (v if isinstance(v, (int, float, bool, str, list, dict)) else str(v))
@@ -275,13 +389,34 @@ def to_markdown(entries: List[Dict], target: str = "", meta: Optional[Dict] = No
         L.append(f"建议动作：{_hint_for(reason)}")
         L.append("")
         for e in items[:60]:
-            title = e.get("type") or e.get("extra", {}).get("phase") or e.get("kind") or "?"
+            _ex = e.get("extra", {}) if isinstance(e.get("extra"), dict) else {}
+            # Round123：gap 条目 md 标题可读化——裸「gap」对人复核无信息量，
+            # engine_timeout 用「引擎超时: engine @ param」，其余沿用 phase/kind 回退。
+            if e.get("kind") == "gap" and _ex.get("engine"):
+                title = "引擎超时: %s @ %s" % (_ex.get("engine"), _ex.get("param") or _ex.get("target") or "?")
+            elif e.get("kind") == "gap" and _ex.get("phase"):
+                # Round124：phase 类 gap 标题中文化——裸英文 phase 名对人复核无语义。
+                # 未知 phase 名原样保留（向后兼容新增阶段）。
+                _PHASE_CN = {"recon": "信息收集", "agent_coordinator": "多智能体协同",
+                             "verify": "交叉验证", "taskgen": "任务生成",
+                             "scan": "主动扫描", "extras": "附加探测"}
+                _pv_name = _ex.get("phase")
+                title = "阶段中断: %s（%s）" % (_PHASE_CN.get(_pv_name, _pv_name), _pv_name)
+            else:
+                # Round125：gap 无 engine/phase 时（如 ai_unavailable_static 降级告警），
+                # reason_cn 是最可读的人类描述，优先于裸 kind。
+                title = e.get("type") or (e.get("reason_cn") if e.get("kind") == "gap" else None) or _ex.get("phase") or e.get("kind") or "?"
             L.append(f"### [{e.get('review_id', '')}] {title}")
             for k in ("url", "parameter", "payload", "method", "source", "engine",
                       "severity_claimed", "confidence", "engine_confidence", "ai_verdict",
                       "verdict", "evidence"):
                 if e.get(k):
                     L.append(f"- **{k}**：`{str(e[k])[:300]}`")
+            # 2026-12-08（Round108 续）：实锤键随条目进台账后，md 渲染面必须展示，
+            # 否则人工复核在 jsonl 里能查到、在 md 一屏里依然看不到（半截缺口）。
+            _proof_lines = [k for k in HARD_PROOF_KEYS if e.get(k)]
+            if _proof_lines:
+                L.append("- **引擎实锤标记**：" + "、".join(f"`{k}`" for k in _proof_lines))
             if e.get("reproduce_cmd"):
                 L.append(f"- **复现命令**：\n  ```bash\n  {str(e['reproduce_cmd'])[:400]}\n  ```")
             if e.get("extra"):

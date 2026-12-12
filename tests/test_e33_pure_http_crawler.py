@@ -234,3 +234,48 @@ class TestSchemeInference:
         _install_fake_aiohttp(monkeypatch, pages)
         out = await _collector()._fallback_crawl(LOOPBACK_HOSTPORT)
         assert LOOPBACK_BASE_HTTPS + "/a" in out
+
+
+# ---------- 2026-12-08 R139: 无引号 href 守卫（爬虫覆盖面回归） ----------
+# 历史事故: href 提取正则只匹配带引号属性, 无引号 HTML（href=/item?id=1, HTML5 合法语法）全部漏配
+# → 同源爬虫只回首页一个端点, 参数级引擎（SQLi/XSS/LFI）饿死（R138 实测 /item 零覆盖）。
+# 修复后正则 href=["\"]?([^"\" >]+)["\"]? 要求无引号形态也能提取。
+class TestUnquotedHrefCrawl:
+    def test_unquoted_href_endpoints_enter_pool(self, monkeypatch):
+        """无引号 href（HTML5 合法）必须入端点池——R138 /item 零覆盖回归锁。"""
+        import vulnclaw.core.utils as _cu
+        pages = {
+            LOOPBACK_BASE + "/": LOOPBACK_BASE + '/ <a href=/item?id=1>i</a> <a href=/search?q=x>s</a>',
+            LOOPBACK_BASE + "/item?id=1": LOOPBACK_BASE + '/item <a href=/file?path=./>f</a>',
+            LOOPBACK_BASE + "/search?q=x": LOOPBACK_BASE + '/search',
+            LOOPBACK_BASE + "/file?path=./": LOOPBACK_BASE + '/file',
+        }
+        async def fake_get(url, **kw):
+            body = pages.get(url)
+            if body is None:
+                return 404, "", {}
+            return 200, body, {}
+        monkeypatch.setattr(_cu, "async_get", fake_get)
+        from vulnclaw.modules.recon import crawl_same_origin
+        import asyncio
+        out = asyncio.run(crawl_same_origin(LOOPBACK_BASE + "/", session=None, max_depth=2))
+        assert any("/item" in u for u in out), "unquoted /item missing"
+        assert any("/search" in u for u in out), "unquoted /search missing"
+        assert any("/file" in u for u in out), "unquoted /file missing"
+        assert out.get(LOOPBACK_BASE + "/item?id=1") == ["id"], out
+
+    def test_quoted_href_still_extracted(self, monkeypatch):
+        """带引号 href 原行为不回归。"""
+        import vulnclaw.core.utils as _cu
+        pages = {
+            LOOPBACK_BASE + "/": LOOPBACK_BASE + '/ <a href="/q?a=1">q</a>',
+            LOOPBACK_BASE + "/q?a=1": LOOPBACK_BASE + '/q',
+        }
+        async def fake_get(url, **kw):
+            body = pages.get(url)
+            return (200, body, {}) if body is not None else (404, "", {})
+        monkeypatch.setattr(_cu, "async_get", fake_get)
+        from vulnclaw.modules.recon import crawl_same_origin
+        import asyncio
+        out = asyncio.run(crawl_same_origin(LOOPBACK_BASE + "/", session=None, max_depth=2))
+        assert LOOPBACK_BASE + "/q?a=1" in out, sorted(out)

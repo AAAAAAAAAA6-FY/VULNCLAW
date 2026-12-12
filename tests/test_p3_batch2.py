@@ -262,9 +262,10 @@ class TestDecisionLayers:
         assert tasks[0].task_data["strategic_priority"] == 1
         assert "strategic_priority" not in tasks[1].task_data
 
-    def test_three_layer_off_by_default(self):
+    def test_three_layer_on_by_default(self):
+        """2026-12-06 用户裁决：AI 增强默认启动。"""
         from vulnclaw.ai.orchestration.decision_layers import three_layer_enabled
-        assert three_layer_enabled() is False  # settings 未声明 → 默认关
+        assert three_layer_enabled() is True  # 默认开
 
 
 # ============================================================

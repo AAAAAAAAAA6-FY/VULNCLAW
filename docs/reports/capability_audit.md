@@ -6,11 +6,11 @@
 
 | 指标 | 值 |
 | --- | --- |
-| 引擎注册总数 | 101 |
-| fast 档引擎数 | 80 |
-| standard 档引擎数 | 92 |
+| 引擎注册总数 | 104 |
+| fast 档引擎数 | 84 |
+| standard 档引擎数 | 96 |
 | fast 中缺 cost 登记数 | 0 |
-| 未入档引擎数（豁免成员） | 7 |
+| 未入档引擎数（豁免成员） | 6 |
 
 ## 未入档引擎（全部应为 taskgen 直驱/豁免成员）
 
@@ -19,7 +19,6 @@
 - `iac_misconfig`
 - `mobile_static`
 - `re_static`
-- `schema_fuzz`
 - `symbolic_logic`
 
 ## fast 档引擎清单
@@ -80,8 +79,11 @@
 | `prototype_pollution` | P1 | yes |
 | `race_condition` | P1 | yes |
 | `rate_limit` | P1 | yes |
+| `redis_unauth` | P1 | yes |
 | `request_smuggling` | P1 | yes |
 | `rfi` | P1 | yes |
+| `schema_fuzz` | P1 | yes |
+| `second_order_injection` | P1 | yes |
 | `security_headers` | P1 | yes |
 | `sequence_chain` | P1 | yes |
 | `session` | P1 | yes |
@@ -93,6 +95,7 @@
 | `ssrf` | P0 | yes |
 | `ssti` | P0 | yes |
 | `state_chain` | P1 | yes |
+| `stored_param_chain` | P1 | yes |
 | `stored_tracker` | P1 | yes |
 | `struts2_ognl` | P0 | yes |
 | `subdomain_takeover` | P1 | yes |

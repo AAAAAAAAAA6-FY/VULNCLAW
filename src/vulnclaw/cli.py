@@ -992,6 +992,13 @@ def main(argv: list[str] | None = None) -> None:
         help=argparse.SUPPRESS,
     )
     scan_parser.add_argument(
+        "--handoff-feedback",
+        dest="handoff_feedback",
+        default="",
+        help="R146: 外部裁决回灌文件路径（handoff_*.json 被外部 AI/人工批注 decisions 后的副本）。"
+             "命中 url+type+parameter 的 finding 用外部结论作决定票，免 AI 投票。空=不回灌。",
+    )
+    scan_parser.add_argument(
         "--replay",
         default="",
         help="重放外部 AI 给出的验证步骤（JSON 文件路径）。安全约束：只接受白名单步骤类型"
@@ -1618,8 +1625,16 @@ def main(argv: list[str] | None = None) -> None:
                   "要常规编排就删掉 --dag", file=sys.stderr)
             sys.exit(2)
         if getattr(args, "handoff", False):
-            print("⚠️ --handoff 当前未接线（write_handoff 全仓零调用点），本参数不会触发导出；"
-                  "真正开关是 HANDOFF_ENABLED", file=sys.stderr)
+            print("ℹ️ --handoff 已生效：扫描收尾 phases_report 自动导出移交包（开关 HANDOFF_ENABLED）；"
+                  "裁决回灌用 --handoff-feedback <file>", file=sys.stderr)
+        # R146: 外部裁决回灌——环境变量优先于 .env（settings 双源，env 优先）
+        _hfb = str(getattr(args, "handoff_feedback", "") or "").strip()
+        if _hfb:
+            if not os.path.isfile(_hfb):
+                print(f"❌ --handoff-feedback 文件不存在: {_hfb}", file=sys.stderr)
+                sys.exit(2)
+            os.environ["HANDOFF_FEEDBACK"] = _hfb
+            print(f"📥 [handoff-feedback] 外部裁决回灌已启用: {_hfb}", file=sys.stderr)
         _dag = bool(args.dag) or _mode == "dag"
         if _dag:
             fwd += ["--dag", "--agents", str(args.agents)]

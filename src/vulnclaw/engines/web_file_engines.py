@@ -258,6 +258,18 @@ class LFIEngine(BaseEngine):
                         if (p, desc) not in result:
                             result.append((p, desc))
 
+        # 2026-12-11 /include MISS 修复：RFI / php wrapper 语料排在 _base_payloads
+        # 尾部（L143-145 等），max_count 截断后永远轮不到 ⇒ 整链路 /include 全盲。
+        # 必达探针：无论 max_count 多小，尾部追加这些高价值探针（保序去重，
+        # 最多 +MUST_REACH_tail 条，可控成本）。
+        must_reach = [p for p, d in payloads if d.startswith(('RFI', 'PHP '))]
+        seen = set(result)
+        for p in must_reach:
+            if p not in seen:
+                idx = next(i for i, (pp, dd) in enumerate(payloads) if pp == p)
+                result.append((p, payloads[idx][1]))
+                seen.add(p)
+
         if len(self._payload_cache) >= self._cache_max_size:
             oldest_key = next(iter(self._payload_cache))
             del self._payload_cache[oldest_key]

@@ -48,7 +48,7 @@ def test_scan_hits_session_cookie_deser():
     try:
         async def _run():
             eng = DeserializationEngine()
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 return await eng.scan("http://127.0.0.1:8121/", session)
         import asyncio
         fs = asyncio.run(_run())
@@ -79,7 +79,7 @@ def test_no_session_cookie_zero_probe():
     try:
         async def _run():
             eng = DeserializationEngine()
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 return await eng.scan("http://127.0.0.1:8122/", session)
         import asyncio
         fs = asyncio.run(_run())

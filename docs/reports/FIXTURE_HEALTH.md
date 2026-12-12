@@ -11,7 +11,16 @@
   ⇒ 未检出是**正确行为**，既不算坏、也不算已覆盖，单列一类以保持可见。
 
 ```
-FIXTURE_CASES=585 POSITIVE=393 NEGATIVE=192 BAD=0 ORACLE_COVERED=46 GATED=1
+FIXTURE_CASES=585 POSITIVE=393 NEGATIVE=192 BAD=9 ORACLE_COVERED=46 GATED=1
+  BAD  graphql::graphql_alias_collision_error  -> 假正例（positive 但未检出）
+  BAD  graphql::graphql_recursive_query_error  -> 假正例（positive 但未检出）
+  BAD  graphql::graphql_recursive_no_depth_limit  -> 假正例（positive 但未检出）
+  BAD  graphql::graphql_alias_collision_timeout  -> 假正例（positive 但未检出）
+  BAD  graphql::graphql_recursive_query_timeout  -> 假正例（positive 但未检出）
+  BAD  graphql::graphql_alias_collision_perf  -> 假正例（positive 但未检出）
+  BAD  graphql::graphql_recursive_query_perf  -> 假正例（positive 但未检出）
+  BAD  xss::reflected_attr_context  -> 假正例（positive 但未检出）
+  BAD  xss::reflected_tag_context_svg  -> 假正例（positive 但未检出）
   KNOWN(oracle)  dns_rebinding::ttl_toctou_ip_flip  -> oracle_covered: 判定通道 fixture 无法表达，已由离线单测覆盖 ⇒ 跳过执行（不判好坏）
   KNOWN(oracle)  dns_rebinding::mixed_network_a_records  -> oracle_covered: 判定通道 fixture 无法表达，已由离线单测覆盖 ⇒ 跳过执行（不判好坏）
   KNOWN(oracle)  dns_rebinding::stable_single_public_ip_long_ttl  -> oracle_covered: 判定通道 fixture 无法表达，已由离线单测覆盖 ⇒ 跳过执行（不判好坏）

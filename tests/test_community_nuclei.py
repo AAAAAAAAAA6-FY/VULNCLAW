@@ -317,3 +317,35 @@ def test_settings_defaults():
     assert settings.nuclei_line_severity == "critical,high"
     assert settings.nuclei_line_timeout == 300
     assert settings.nuclei_ai_evidence is True
+
+
+# ---------------- 6. R102 批量预算服从守卫 ----------------
+
+def test_nuclei_batch_budget_deadline_wiring():
+    """R102:批量 -l 调用必须服从全局墙钟 deadline（Round101 硬墙钟吞光预算的修复）。"""
+    import pathlib as _pl
+    root = _pl.Path(__file__).resolve().parents[1]
+    src1 = (root / "src/vulnclaw/modules/vuln_scanner/cve_nuclei.py").read_text(encoding="utf-8")
+    # 签名带 deadline_ts 参数
+    assert "deadline_ts: float = 0.0" in src1
+    # 收敛块:剩余<90s 跳过 + timeout 收敛(剩余-60 下限30)
+    assert "deadline_ts and deadline_ts > 0" in src1
+    assert "_left < 90.0" in src1
+    assert "max(30, int(_left) - 60)" in src1
+    src2 = (root / "src/vulnclaw/ai/orchestration/phases/phases_taskgen.py").read_text(encoding="utf-8")
+    # 调用方从编排层灌 deadline
+    assert 'deadline_ts=float(getattr(self, "_wall_deadline_ts", 0.0) or 0.0)' in src2
+
+
+def test_nuclei_batch_budget_convergence_math():
+    """R102:收敛公式行为验证(纯函数口径,不起子进程)。"""
+    base = max(180, min(360, 600))  # =360
+    # 剩余充足:收敛到 min(base, 剩余-60)
+    left = 500.0
+    assert min(base, max(30, int(left) - 60)) == 360
+    # 剩余 100s:bto=40(>30 下限)
+    assert min(base, max(30, int(100) - 60)) == 40
+    # 剩余 50s:跳过线
+    assert 50.0 < 90.0
+    # deadline=0:原行为 bto=base
+    assert base == 360

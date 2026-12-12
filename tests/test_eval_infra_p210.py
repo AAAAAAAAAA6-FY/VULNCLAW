@@ -19,7 +19,7 @@ def test_generator_idempotent(tmp_path):
     r = subprocess.run([
         str(_ROOT / "venv" / "Scripts" / "python.exe"),
         str(_ROOT / "scripts" / "eval_infra_bootstrap.py"),
-    ], capture_output=True, timeout=120)
+    ], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
     assert r.returncode == 0, r.stderr[:300]
     h2 = out.read_bytes()
     assert h1 == h2, "生成器输出非幂等"
@@ -47,7 +47,7 @@ def test_reconcile_no_args_usage():
     r = subprocess.run([
         str(_ROOT / "venv" / "Scripts" / "python.exe"),
         str(_ROOT / "scripts" / "dual_ledger_reconcile.py"),
-    ], capture_output=True, timeout=60)
+    ], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     assert r.returncode == 2
     assert b"usage:" in r.stdout
 
@@ -63,7 +63,7 @@ def test_reconcile_overlap_detection(tmp_path):
         str(_ROOT / "venv" / "Scripts" / "python.exe"),
         str(_ROOT / "scripts" / "dual_ledger_reconcile.py"),
         str(r1), str(r2),
-    ], capture_output=True, timeout=60)
+    ], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     assert r.returncode == 1
     assert b"FAIL" in r.stdout
 
@@ -78,6 +78,6 @@ def test_reconcile_clean_pass(tmp_path):
         str(_ROOT / "venv" / "Scripts" / "python.exe"),
         str(_ROOT / "scripts" / "dual_ledger_reconcile.py"),
         str(r1), str(r2),
-    ], capture_output=True, timeout=60)
+    ], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     assert r.returncode == 0
     assert b"NO-BASELINE" in r.stdout

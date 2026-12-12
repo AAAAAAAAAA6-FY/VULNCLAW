@@ -92,6 +92,7 @@ def test_negative_control_fake_tp_turns_ratchet_red_then_green() -> None:
             cmd, cwd=str(ROOT), env=dict(os.environ),
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=600,
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
         assert red.returncode != 0, (
             "负向对照失败：账本被塞入假 tp_after 后棘轮测试仍然绿——守卫没有牙齿。\n"
@@ -103,6 +104,7 @@ def test_negative_control_fake_tp_turns_ratchet_red_then_green() -> None:
         cmd, cwd=str(ROOT), env=dict(os.environ),
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         timeout=600,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert green.returncode == 0, (
         "负向对照收尾失败：恢复原账本后棘轮测试仍红。\n"

@@ -47,7 +47,7 @@ scenarios:
     start_cmd: "docker compose -f <compose_file> up -d"
     scan_cmd: "python scan.py scan -t <target_url>"
     cleanup_cmd: "docker compose -f <compose_file> down -v"
-    notes: "本机实测：GET query 打不到反序列化入口（引擎能力边界如实漏检）；无回显链需 OOB。"
+    notes: "2026-12-10 真靶复证：FastjsonDeserializationEngine._probe_post_body（POST /json @type AutoCloseable 自探针）实锤 Critical（report_http___127_0_0_1_8090_20261210_124725）；GET query 打不到属能力边界已由 POST 向量补齐；无回显链仍需 OOB。"
 
   - name: log4shell
     scenario_dir: "<vulhub-repo>/log4j/CVE-2021-44228/"
@@ -67,7 +67,7 @@ scenarios:
     start_cmd: "docker compose -f <compose_file> up -d"
     scan_cmd: "python scan.py scan -t <target_url>"
     cleanup_cmd: "docker compose -f <compose_file> down -v"
-    notes: "本机实测：反射 XSS TP×2（caption 属性注入 + javascript: 伪协议）；S2-045 真入口是 multipart Content-Type 头（引擎 GET 向量够不到，与 fastjson 同类边界）。"
+    notes: "本机实测：反射 XSS TP×2（caption 属性注入 + javascript: 伪协议）；S2-045 真入口是 multipart Content-Type 头（引擎 GET 向量够不到，与 fastjson 同类边界）。；2026-12-10：S2-045 探针新增响应头观测面（X-VLC-S2045 nonce，OGNL 清排除类后 setHeader），真容器 / 与 /doUpload.action 双端点 100% 命中 Critical，静默 200 无回显面已实锤（见当日日志）。"
 
   - name: shiro
     scenario_dir: "<vulhub-repo>/shiro/CVE-2016-4437/"
@@ -117,7 +117,7 @@ scenarios:
     start_cmd: "docker compose -f <compose_file> up -d"
     scan_cmd: "python scan.py scan -t <target_url>"
     cleanup_cmd: "docker compose -f <compose_file> down -v"
-    notes: "非 HTTP 服务：target_url 仍填端口映射地址，验证以 INFO/PING 响应为准（本机 PING=PONG、requirepass 空已实测）。"
+    notes: "非 HTTP 服务：target_url 填 redis://127.0.0.1:6379/（normalize_target_url 已放行 redis scheme）。2026-12-11 RedisUnauthEngine（redis_unauth，只读 PING/INFO/DBSIZE）真靶实锤 Critical（PING=PONG redis_version=4.0.14 DBSIZE=0）；主链路 e2e 墙钟优化（HTTP 引擎对无 HTTP 面靶空转 300s）待办。"
 
   - name: api-bola
     scenario_dir: "<vulhub-repo>/api/  # 上游目录为空：需操作员提供真实场景"

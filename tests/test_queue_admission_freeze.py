@@ -21,7 +21,6 @@ import pytest
 from vulnclaw.ai.orchestration import smart_queue as sq
 from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
-logging.disable(logging.INFO)
 
 _SEQ = {"n": 0}
 

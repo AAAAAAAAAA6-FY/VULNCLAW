@@ -38,6 +38,9 @@ ALLOWED_ROOT_ITEMS = {
     # 未登记曾致 root_is_clean 变红（实证失败信息 `根目录出现未登记条目: ['viz']`）。
     # 已加入 .gitignore；要留档的卡片请复制到 docs/ 或 _runtime_cache/。
     "viz",
+    # interactsh 客户端运行时目录（**工具产物**：interactsh-client/config.yaml，nuclei OOB 生态）。
+    # 2026-12-07 登记：未登记曾致 root_is_clean 变红；与 viz/.archify 同类工具产物。
+    "interactsh-client",
     # DSH AgentTeams 插件的运行时状态目录（**工具产物**，与上面的 .archify / viz 同类）。
     # 2026-10-18 登记：内容为 archive/ 与 retired-members.json（成员/任务归档），
     # 未登记曾致 root_is_clean 变红（实证失败信息 `根目录出现未登记条目: ['.agent-teams', ...]`）。
@@ -352,6 +355,7 @@ def test_pytest_session_leaves_no_new_untracked_files():
             ["git", "status", "--porcelain"],
             cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=60, check=True,
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         ).stdout
         return {line for line in out.splitlines() if line.startswith("??")}
 
@@ -384,6 +388,7 @@ def test_pytest_session_leaves_no_new_untracked_files():
          "-q", "-k", _cross_process_flaky],
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=600, env={**os.environ},
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert r.returncode == 0, (
         f"子 pytest 自身失败（rc={r.returncode}），计数前提不成立："

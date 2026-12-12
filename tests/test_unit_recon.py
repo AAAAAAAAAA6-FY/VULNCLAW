@@ -503,3 +503,59 @@ class TestScaleReportDuringCrawl:
                         f"；全部上报记录={reports}，总抓取={fetches['n']}")
         assert max(a for a, _ in reports) > during[0], (
             f"上报值未随发现数增长：{reports}")
+
+
+
+class TestDetectTechNormalization:
+    """Round32：_detect_tech Server/X-Powered-By 原文规范化——bandit 键 tech 段宁空勿脏。"""
+
+    @staticmethod
+    def _make_orch():
+        # phases_recon 是 mixin 模块（无类定义）：self 来自宿主。
+        # 守卫用 SimpleNamespace 注入真实静态方法，直接调模块级 _detect_tech。
+        from types import SimpleNamespace
+        from vulnclaw.ai.orchestration.phases import phases_recon
+        return SimpleNamespace(_normalize_tech_token=phases_recon._normalize_tech_token)
+
+    def _det(self, headers, text=""):
+        from vulnclaw.ai.orchestration.phases import phases_recon
+        return phases_recon._detect_tech(self._make_orch(), headers, text)
+
+    def test_basehttp_noise_becomes_python(self):
+        # 探针自身 Server 原文不再直塞
+        out = self._det({"Server": "BaseHTTP/0.6 Python/3.14.6"}, "")
+        assert "BaseHTTP/0.6 Python/3.14.6" not in out
+        assert "Python" in out
+
+    def test_nginx_version_normalized(self):
+        out = self._det({"Server": "nginx/1.24.0"}, "")
+        assert out == ["Nginx"]
+
+    def test_unknown_server_dropped(self):
+        out = self._det({"Server": "SomeUnknown/9.9"}, "")
+        assert out == []
+
+    def test_x_powered_by_normalized(self):
+        out = self._det({"X-Powered-By": "PHP/8.2.12"}, "")
+        assert out == ["PHP"]
+
+    def test_dispatcher_detect_tech_stack_same_cure(self):
+        """Round32b：dispatcher._detect_tech_stack 与 recon 同病同治——Server 原文规范化。"""
+        from types import SimpleNamespace
+        import vulnclaw.ai.dispatcher as _d
+        _cls = None
+        for _name in dir(_d):
+            _obj = getattr(_d, _name)
+            if isinstance(_obj, type) and hasattr(_obj, "_detect_tech_stack"):
+                _cls = _obj
+                break
+        if _cls is None:
+            pytest.skip("dispatcher 技术栈检测类不可定位")
+        inst = _cls.__new__(_cls)
+        out = inst._detect_tech_stack({"Server": "BaseHTTP/0.6 Python/3.14.6"}, "")
+        assert "BaseHTTP/0.6 Python/3.14.6" not in out
+        assert "Python" in out
+        out2 = inst._detect_tech_stack({"X-Powered-By": "nginx/1.24.0"}, "")
+        assert out2 == ["Nginx"]
+        out3 = inst._detect_tech_stack({"Server": "SomeUnknown/9.9"}, "")
+        assert out3 == []

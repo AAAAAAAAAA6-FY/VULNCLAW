@@ -764,13 +764,23 @@ class ReActAgent:
 
     def _detect_tech_stack(self, headers: Dict, text: str) -> List[str]:
         techs = []
-        server = headers.get("Server", "")
-        x_powered = headers.get("X-Powered-By", "")
-        if server:
-            techs.append(server)
-        if x_powered:
-            techs.append(x_powered)
-
+        # Round32b：与 phases_recon._detect_tech 同病同治——Server/X-Powered-By
+        # 原文直塞 tech_stack 会让 bandit v2 键 tech 段永不复用。复用同一
+        # 规范化映射（单一事实源），认不出的原文丢弃（宁空勿脏）。
+        try:
+            from vulnclaw.ai.orchestration.phases.phases_recon import _normalize_tech_token
+        except ImportError:
+            _normalize_tech_token = None
+        for _hk in ("Server", "X-Powered-By"):
+            _raw = str(headers.get(_hk, "") or "").strip()
+            if not _raw:
+                continue
+            if _normalize_tech_token is not None:
+                _norm = _normalize_tech_token(_raw)
+                if _norm:
+                    techs.append(_norm)
+            else:
+                techs.append(_raw)  # 映射不可用时退回旧行为（fail-open 保可用性）
         keywords = {
             "wordpress": "WordPress", "laravel": "Laravel",
             "django": "Django", "react": "React",

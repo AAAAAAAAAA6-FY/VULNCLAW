@@ -118,6 +118,7 @@ def _run_snippet(extra_env=None):
         [sys.executable, "-c", _SNIPPET],
         cwd=_ROOT, env=env, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=180,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert proc.returncode == 0, f"子进程失败: {proc.stderr[-800:]}"
     line = [l for l in proc.stdout.splitlines() if l.startswith("RESULT:")]

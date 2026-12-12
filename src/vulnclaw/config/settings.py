@@ -142,6 +142,8 @@ class Settings(BaseSettings):
     xss_dom_static_scan: bool = Field(True, alias="XSS_DOM_STATIC_SCAN")
     handoff_enabled: bool = Field(True, alias="HANDOFF_ENABLED")
     handoff_max_clues: int = Field(30, alias="HANDOFF_MAX_CLUES")
+    # R146: 外部裁决回灌文件路径（handoff_feedback.py 载入格式）；空=不回灌。
+    handoff_feedback: str = Field("", alias="HANDOFF_FEEDBACK")
     # ① Only allow whitelist step types (login/http_request/wait/expect), **ban shell**;
     # ② The target of the request must be within the scanning target domain (prevent being lured to attack third parties);
     replay_enabled: bool = Field(True, alias="REPLAY_ENABLED")
@@ -385,6 +387,13 @@ class Settings(BaseSettings):
     verify_evidence_pack: bool = Field(True, alias="VERIFY_EVIDENCE_PACK")
     verify_probe_before_ai: bool = Field(True, alias="VERIFY_PROBE_BEFORE_AI")
     llm_as_judge_dedup: bool = Field(True, alias="LLM_AS_JUDGE_DEDUP")
+    # 2026-12-12 (R11): 同簇路径变体折叠 —— 同 host+type+method+param 仅 path 不同且数量达阈值的
+    # finding 簇折叠为最强 1 条 + variant_paths 清单（struts2 复扫 47 条 CRLF 洪水实证）。
+    dedupe_fold_path_variants: bool = Field(True, alias="DEDUPE_FOLD_PATH_VARIANTS")
+    dedupe_fold_path_min_variants: int = Field(5, alias="DEDUPE_FOLD_PATH_MIN_VARIANTS")
+    # 2026-12-12 R12-①：CRLF 引擎跨任务簇级等价预探开关（true=对同 host+param
+    # 路径变体先单发已知命中 payload 预探，复现即抑制重复 check；关掉即回旧行为）。
+    crlf_equiv_skip: bool = Field(True, alias="CRLF_EQUIV_SKIP")
     # C10: Hallucination suppression (enforce non-empty evidence and reproducibility, otherwise downgrade to low confidence)
     hallucination_suppression: bool = Field(True, alias="HALLUCINATION_SUPPRESSION")
 
@@ -394,6 +403,10 @@ class Settings(BaseSettings):
     # 2026-10-03：`report_sarif` / `report_include_poc` / `crawl_js_sourcemap` /
     # All four default declarations are consistent with the original hard-coded behavior, so there is **zero behavioral change** in wiring.
     report_sarif: bool = Field(True, alias="REPORT_SARIF")
+    # Round47：Markdown 版客户报告默认随扫描产出（交付面补齐——此前仅函数存在无人调用）
+    report_markdown: bool = Field(True, alias="REPORT_MARKDOWN")
+    # Round84：执行摘要 AI 建议增强的 LLM 调用超时（秒）——无超时会拖死报告渲染段，被硬墙钟 cancel 后正式五件套缺失
+    report_ai_summary_timeout_s: float = Field(30.0, alias="REPORT_AI_SUMMARY_TIMEOUT_S")
     report_include_poc: bool = Field(True, alias="REPORT_INCLUDE_POC")
     scan_diff: bool = Field(True, alias="SCAN_DIFF")
     scan_diff_baseline: str = Field("", alias="SCAN_DIFF_BASELINE")
@@ -1016,7 +1029,7 @@ class Settings(BaseSettings):
 
     backpressure_enabled: bool = Field(False, alias="BACKPRESSURE_ENABLED")
     multi_agent_verify: bool = Field(False, alias="MULTI_AGENT_VERIFY")
-    ai_three_layer: bool = Field(False, alias="AI_THREE_LAYER")
+    ai_three_layer: bool = Field(True, alias="AI_THREE_LAYER")
     rl_bandit_state_path: str = Field("_runtime_cache/rl_bandit_state.json", alias="RL_BANDIT_STATE_PATH")
     # This path reads local cve_index (no network call), fails silently, only produces draft ledger for review, does not change the main result.
     enable_growth_ingest: bool = Field(True, alias="ENABLE_GROWTH_INGEST")
@@ -1330,6 +1343,12 @@ class Settings(BaseSettings):
     # Failure circuit breaker: consecutive failures reach threshold ⇒ cool down this host, avoid spinning in retry.
     http_breaker_fail_threshold: int = Field(25, alias="HTTP_BREAKER_FAIL_THRESHOLD")
     http_breaker_cooldown_s: float = Field(60.0, alias="HTTP_BREAKER_COOLDOWN_S")
+    # 2026-12-06 WAF 哨兵（扫描中途拦截观测）：滑动窗口条数 + 窗口时长；降级后 payload 深度减半系数由消费方内置。
+    waf_sentinel_enabled: bool = Field(True, alias="WAF_SENTINEL_ENABLED")
+    waf_sentinel_window: int = Field(20, alias="WAF_SENTINEL_WINDOW")
+    waf_sentinel_ttl_s: float = Field(180.0, alias="WAF_SENTINEL_TTL_S")
+    # 2026-12-06 engine_plan bandit 空转经验消费：同引擎累计样本阈值（hits==0 且样本>=此值 → 开局裁剪）。
+    engine_plan_bandit_min_samples: int = Field(12, alias="ENGINE_PLAN_BANDIT_MIN_SAMPLES")
     js_signer_audit_dir: str = Field("_runtime_cache/js_signer", alias="JS_SIGNER_AUDIT_DIR")
     js_signer_max_gen_per_target: int = Field(20, alias="JS_SIGNER_MAX_GEN_PER_TARGET")
     js_triage_audit_dir: str = Field("_runtime_cache/js_triage", alias="JS_TRIAGE_AUDIT_DIR")

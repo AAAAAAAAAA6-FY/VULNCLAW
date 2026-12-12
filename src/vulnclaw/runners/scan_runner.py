@@ -89,6 +89,19 @@ def write_partial_snapshot(reason="interrupt", force=False):
         }
         _partial_report_path(st["target"]).write_text(
             json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+        # 2026-12-07（Round86）：partial 落盘顺带 append 命中漏斗账本行——
+        # SIGKILL 场景 _funnel_summary()（终稿门尾部）永不执行，账本整轮丢失；
+        # 此处保证"被杀轮"也有 partial_snapshot 语义的账本记录可对账。
+        try:
+            from vulnclaw.ai.orchestration.orchestrator import snapshot_funnel_ledger
+            _frow = snapshot_funnel_ledger()
+            if _frow:
+                _fp = os.path.join(str(PROJECT_CACHE_DIR), "metrics", "finding_funnel.jsonl")
+                os.makedirs(os.path.dirname(_fp), exist_ok=True)
+                with open(_fp, "a", encoding="utf-8") as _fw:
+                    _fw.write(json.dumps(_frow, ensure_ascii=False, default=str) + "\n")
+        except Exception:  # noqa: BLE001 - 账本补记失败不得影响 partial 报告
+            pass
         st["last_ts"] = now
         return True
     except Exception:  # noqa: BLE001 - Bottom path must not throw exceptions
@@ -2682,9 +2695,8 @@ async def _phase_persist_json(args, target, report, _ptimer):
             _meta = {"target": str(target), "ts": timestamp,
                      "summary": (report or {}).get("pending_review_summary") or {}}
             _rp_md.write_text(to_markdown(_pr, target=str(target), meta=_meta), encoding="utf-8")
-            with open(_rp_jl, "w", encoding="utf-8") as _prf:
-                for _e in _pr:
-                    _prf.write(json.dumps(_e, ensure_ascii=False, default=str) + "\n")
+            from vulnclaw.core.utils import atomic_write_text as _awt_jl  # 2026-12-08 atomic write
+            _awt_jl(_rp_jl, "".join(json.dumps(_e, ensure_ascii=False, default=str) + "\n" for _e in _pr))
             report["needs_review_files"] = [str(_rp_md), str(_rp_jl)]
             logger.info(f"🧾 待复核台账已落盘: {len(_pr)} 条 → {_rp_md.name} / {_rp_jl.name}")
     except Exception as _pr_e:  # noqa: BLE001 - Ledger output does not affect report writing
@@ -2749,6 +2761,13 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
                     _detail = _prof.report_detail
             except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
+        # Round41b：执行摘要 AI 建议增强（fail-soft；写回 report 供 build_executive_summary 消费）
+        try:
+            from vulnclaw.core.report_generator import ai_enhance_executive_summary as _ai_es
+            await _ai_es(report)
+        except Exception as _ai_es_e:  # noqa: BLE001 - AI 增强失败不阻断报告渲染
+            logger.debug(f"[ExecSummary] AI 建议增强异常（忽略）: {_ai_es_e}")
+
         success = generate_html_report(
             report,
             html_path,
@@ -2790,6 +2809,17 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
         except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             print(f"⚠️ SARIF报告生成异常（忽略）: {e}")
 
+    # Round47：Markdown 版客户报告（默认开，REPORT_MARKDOWN=false 关）——
+    # HTML 是交互面，Markdown 是交付/归档/工单贴付面（此前函数齐备但无人调用）。
+    if settings.report_markdown:
+        try:
+            from vulnclaw.core.report_generator import generate_markdown_report
+            md_path = json_path.with_suffix('.md')
+            generate_markdown_report(report, str(md_path))
+            print(f"📄 Markdown报告: {md_path}")
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
+            print(f"⚠️ Markdown报告生成异常（忽略）: {e}")
+
     try:
         from vulnclaw.core.report_diff import maybe_diff_baseline
         maybe_diff_baseline(report, str(target), safe_target, json_path)
@@ -2805,6 +2835,31 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
         _cov_path = json_path.parent / "coverage.json"
         _ledger.write(out_path=str(_cov_path), engine_fullset=_fullset, complete=True)
         print(f"📄 覆盖账本: {_cov_path}")
+        # 2026-12-09 GT 覆盖对账守卫（端点级「该测的测了没有」）：
+        # coverage.json 只记引擎×资产（裸基址）——回答不了「已知注入端点上注入
+        # 引擎跑没跑」。目标自描述真值（/__lab_gt__）存在时做端点×引擎对账，
+        # missed 端点终端 WARNING（回归 24h 内必被抓的机制），结果落盘
+        # gt_reconcile.json 与报告同目录。
+        try:
+            from vulnclaw.core.gt_reconcile import (
+                fetch_gt_manifest_async as _fgt,
+                gt_has_endpoints as _gthas,
+                reconcile as _gtrec,
+                log_reconcile_warning as _gtwarn,
+            )
+            _gt_manifest = await _fgt(str(report.get("target", "")))
+            if _gthas(_gt_manifest):
+                _gt_rows = (_ledger.snapshot() or {}).get("rows") or []
+                _gt_result = _gtrec(_gt_manifest, _gt_rows,
+                                    list(report.get("vulnerabilities") or []))
+                _gtwarn(_gt_result)
+                _gt_path = json_path.parent / "gt_reconcile.json"
+                from vulnclaw.core.utils import atomic_write_text as _gt_awt
+                _gt_awt(str(_gt_path), json.dumps(_gt_result, indent=2, ensure_ascii=False, default=str))
+                print(f"🎯 GT对账: {int(_gt_result['summary']['reached'])}/{int(_gt_result['summary']['gt_endpoints'])}"
+                      f" 覆盖 / {int(_gt_result['summary']['confirmed'])} 确认 → {_gt_path}")
+        except Exception as _gt_e:  # noqa: BLE001 - T15: 对账失败不构成扫描失败
+            logger.debug(f"GT 覆盖对账跳过: {_gt_e}")
     except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         print(f"⚠️ 覆盖账本落盘异常（忽略）: {e}")
 

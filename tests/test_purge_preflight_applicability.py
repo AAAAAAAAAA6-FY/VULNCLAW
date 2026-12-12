@@ -172,6 +172,7 @@ def _run_cli(*argv):
     return subprocess.run(
         [sys.executable, "-P", str(_SCRIPTS / "purge_bridge.py"), *argv],
         capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
 
 

@@ -417,3 +417,72 @@ scan.py
 **守卫**：8 个测试文件 80 测试点全绿（`_runtime_cache/final_guards.out`）。
 
 **已知设计限制**：三臂 A/B/C 顺序同靶执行（非随机隔离等价实例）；FP 判据扩展均以客观 HTTP 事实为锚、无任何语义放水。
+
+---
+
+## 2026-12-06 AI 动态引擎调度四步落地 + WAF 哨兵闭环（AI 追加；快照式，实现以当前代码为准）
+
+**背景**：用户裁决「扫描器应该自己根据目标指纹和响应特征判断用哪些引擎、什么时候收手，而不是靠手工挑引擎」→ 分层决策架构：确定性层（指纹映射+响应硬规则+cost_model 预算守卫）+ AI 层（开局规划/中途换阵/熔断裁决），AI 出计划、规则守底线（P0 核心族永不砍）。
+
+**四步交付**：
+- Step1 指纹情报结构化：recon brief tech_stack/waf_detected/forms 进确定性路由。
+- Step2 开局规划：`src/vulnclaw/core/engine_plan.py`（fingerprint_routes → build_engine_plan → apply_engine_plan 唯一执行口，engine_reachability 登记 expected_disabled source=engine_plan）。
+- Step3 规则兜底：PRIORITY_P0（scan_profiles.py:50）永不 disable。
+- Step4 中途换阵+熔断：`src/vulnclaw/core/waf_sentinel.py`（滑动窗口 20 条/180s，strong=响应头指纹/weak=正文拦截措辞+403/406/418/429/501，降级双通道 strong 连击≥3 或 block 占比≥0.5 且样本≥4，120s 无新证据自动恢复）。
+
+**哨兵闭环五层链路**（观测→决策→执行→开局→报告）：
+1. `core/utils.py` _read_response 出口 note_response（全引擎共享咽喉）；
+2. `phases_executor.py` 派发守门：P0 照发/非 P0 ratio≥0.5 defer 入账 waf_deferred（与 session_expired 守门同构）；
+3. `phases_taskgen.py` degraded 再半折 payload（第二道闭环）；
+4. `engines/base.py` try_waf_bypass _sentinel_trim：降级态 classic 10→3、bypass 15→5（引擎侧第三道）；
+5. `core/engine_plan.py` 哨兵上行通道：brief.domain degraded → _WAF_DOWNGRADE 全量裁剪开局引擎集（reason=waf_sentinel_degraded），AI prompt 带实时哨兵状态（Round6）；
+6. `core/report_generator.py` 报告层 WAF 延后未测单列；`engines/playbook_engine.py` 直连 aiohttp 旁路接哨兵。
+
+**默认行为变更**：`config/settings.py` ai_three_layer 默认 True（显式 AI_THREE_LAYER=false 回退）；实测 source=llm+heuristic（zhipu 真实响应）。新增配置 waf_sentinel_enabled/window/ttl_s。
+
+**守卫**：tests/test_engine_plan.py 11 例、tests/test_waf_sentinel.py 8 例（含 executor defer/taskgen 消费/settings 非幽灵静态断言）、test_engine_adversarial 预算更新（empty 20→35、waf 12→25，3 连跑确定性成本）、test_p3_batch2 test_three_layer_on_by_default。
+
+**验收**：capability_audit AUDIT_OK registry=101/fast=80/standard=92 无回退；adversarial+waf 全家电池 RC=0；全链冒烟 ENGINE_PLAN_SENTINEL_SMOKE_OK（降级→裁剪 backup_file_leak/dirsearch，P0 sqli/xss 保留）。
+
+
+
+---
+
+## 2026-12-07 bandit 学习回路全链贯通（Round11–Round19）
+
+背景：扫描器自学习——哪些引擎对哪类技术栈真出活 / 持续空转，开局规划自动消费跨扫描经验（bandit v2 键），不靠人工挑引擎。
+
+**链路五层**：
+1. `ai/orchestration/smart_queue.py` tech_provider 注入：add_task 咽喉单点补 task_data['tech']（orchestrator 传 recon brief.tech_stack），v2 键 tech 维度运行时真实供给；
+2. `ai/orchestration/bandit.py` 死键淘汰：_MAX_DEAD_KEYS=4000 + _pruned_stats()（save_state 前裁 0-hit 纯死键，fails 降序保留，hits>0 永不裁），state 文件防无限膨胀；
+3. `core/engine_plan.py` dormant 裁剪：_bandit_v2_engine_agg 公共聚合器（v2 键 + 技术栈匹配：brief 有栈认匹配栈+空栈全局，无栈只认空栈）→ 样本≥ENGINE_PLAN_BANDIT_MIN_SAMPLES 且零命中的非 P0 引擎开局裁剪（reason=bandit_dormant），enable-wins 三层闸门（指纹路由 enable 胜出统计）；
+4. `core/engine_plan.py` 产出提词：_bandit_productive_engines（hits>0 降序 top8）→ AI 层 prompt 插「bandit历史产出(引擎(hits))」行，LLM enable 提名贴真实产出（提词不设 P0 过滤——最高产出的恰是 P0）；
+5. midwave 中途换阵：build_midwave_plan（确定性兜底 + LLM 复评 usage_site=engine-plan:midwave）→ smart_queue.cull_by_engine。
+
+**守卫**：tests/test_engine_plan.py 23 例（dormant×4 / prompt 提词×2 / midwave×4 / enable-wins×2 / 哨兵×2）、tests/test_sp16_bandit.py 19 例（含 save_state 淘汰守卫）、getattr 守卫拦真问题（engine_plan 三处 getattr(settings) 兜底改显式访问）。
+
+**存量审计**：scripts/bandit_state_audit.py 持久工具（--json 写 docs/reports/bandit_state_audit.json）——真实 state 1088 键全 v0-legacy（含 target 不可迁移），0 hit/1695 fails；dormant 解析 parts[0]!='v2' 天然拦住存量无误裁。
+
+**验收**：真实 LLM 端到端——php 栈 state（sqli 12 hit/dirsearch 15 fail）→ source=llm+heuristic，dormant 裁 dirsearch + prompt 提词串逐字验证；大电池 133 过 1 skip（engine_plan 23 + waf_sentinel 8 + sp16_bandit 19 + tool_wiring 83）。
+
+**默认行为变更**：settings.engine_plan_bandit_min_samples=12（ENGINE_PLAN_BANDIT_MIN_SAMPLES）。挂账：fast 档快照守卫差异（tests/test_core_imports.py:2897 _SNAPSHOT 34 vs 代码 80，EXTRA=46/MISSING=0，扩表单向合法，建议锚快照到当前值）待裁决。
+
+## 2026-12-07 预算链四刀 + bandit 污染防线（Round60–Round71）
+
+背景：第 11–18 轮真实扫描喂养实战中暴露并修复的三层系统性缺口——bandit 学习回路被 WAF 拦截污染、WAF 哨兵轮边界失忆、attack 预算与 drain 语义冲突。
+
+**A. bandit 学习回路污染防线（Round63/Round65/Round67）**：
+1. 失败回注 WAF 降级豁免：smart_queue.py `waf_degraded_exempt(task_data)` 单一事实源——url/target 双读 → waf_sentinel.host_status=='degraded' → 失败样本不入学习回路（拦截≠引擎无用）；complete_task 与 phases_executor bundle 回注两消费点；
+2. 哨兵轮边界 soft_reset：phases_executor.py DualAgent 轮边界从硬 reset 改 waf_sentinel.soft_reset()（保留窗口 hits 与 degraded_at 只清 streak）——修复『降级→轮边界清零→毫秒密集判败回注→同秒重建降级』的失忆窗口（第 15 轮 17 条污染根因）；
+3. bundle 回注路径补豁免（Round59 落地漏网）：phases_executor bundle 子引擎回注 record 前过同一豁免函数。
+
+**B. 预算链三修复（Round64/Round68/Round69）**：
+1. midwave 前置换阵：orchestrator.py `_midwave_cull` helper + deadline enforcer sleep 前置换阵（被砍任务记 dropped 有账而非判败 failed）——第 16 轮实战首次触发（source=llm+heuristic 出队 11 引擎全非 P0 且无一在产出清单）；
+2. completeness 放宽死代码修复：phases_executor.py:537 reserve=min(attack_budget_reserve_s, max(60, _max_scan*0.35))——默认 3600==3600 时 ceiling 恒 0，放宽机制在默认配置下从未生效；
+3. drain+hard_cap attack 预算下限：drain 模式 + SCAN_DRAIN_HARD_CAP_S>0 时 attack_budget=max(adaptive, _outer*0.75)——修复 20s adaptive 配 176 任务的批量超时倒挂判败（第 18 轮实战：75s 窗口 + 倒挂告警 20+→0 条）。
+
+**C. 顶层 wall 优先级定案（Round71，无代码改动）**：profile_scan_timeout_override > profile.scan_timeout_s > max_scan_time（scan_main.py:650 + orchestrator.py:2910 同款）；wall_tail_s=min(600, max(120, total*0.25))；进程级上限=档位+tail+90s grace。
+
+**守卫清单**：test_sp16_bandit.py TestWafDegradedExemptFailFeedback 3 + TestWafExemptSingleSource 3 + TestExplorationFloor 5；test_engine_plan.py TestMidwavePreDeadline 3 + TestAttackBudgetReserveCeiling 3 + TestDrainCapAttackFloor 2 + TestAiLayerFailureObservable；test_waf_sentinel.py soft_reset 2。全链回归 RC=0。
+
+**实战喂养总战果（第 11–18 轮）**：state 1368→1414（+46），v2 键 266→326；dormant 开局裁剪实战首爆发（ad_enum/xxe/log4shell 三引擎过 12 阈被裁）；Round64 前置换阵实战触发。挂账不变：fast 快照守卫 A/B 待用户裁决、natas32/33、未 commit。

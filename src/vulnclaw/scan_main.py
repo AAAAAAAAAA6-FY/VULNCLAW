@@ -590,6 +590,38 @@ async def _progress_heartbeat(stop_evt: "asyncio.Event", interval: float = 60.0)
                 f"⏳ [心跳] 运行 {int(_time.monotonic() - t0)}s | "
                 f"最近一次网络活动(平台客户端/外部工具): {idle_txt}"
             )
+            try:
+                from vulnclaw.core.utils import target_health_snapshot, transport_health_snapshot
+                _health = target_health_snapshot()
+                for _host, _st in sorted(_health.items()):
+                    if _st.get("in_cooldown"):
+                        _remain = max(0, int(float(_st.get("until", 0.0)) - _time.time()))
+                        logger.warning(
+                            f"🚨 [目标失联] {_host} 处于失败熔断冷却（剩余 {_remain}s）——目标大概率不可达"
+                            f"（容器停止/端口转发残留/网络断开）；该窗口内扫描在空转重试，"
+                            f"期间产出不可信，请检查 docker ps 与端口监听"
+                        )
+                # 2026-12-12 R12-③：熔断之前的传输层连击预警（loopback 也覆盖）——
+                # 容器死亡在熔断豁免目标上没有熔断信号，靠这条提前浮出。
+                _transport = transport_health_snapshot()
+                for _host, _st in sorted(_transport.items()):
+                    _tier = int(_st.get("tier", 0.0) or 0)
+                    if _tier <= 0:
+                        continue
+                    _since = int(max(0.0, _time.time() - float(_st.get("since", 0.0) or 0.0)))
+                    if _tier >= 2:
+                        logger.warning(
+                            f"🚨 [目标失联预警·重] {_host} 传输层连续失败 {_st.get('streak', 0):.0f} 次"
+                            f"（持续 {_since}s）——容器大概率已停止/端口转发残留；"
+                            f"期间产出不可信，请检查 docker ps"
+                        )
+                    else:
+                        logger.warning(
+                            f"⚠️ [目标失联预警] {_host} 传输层连续失败 {_st.get('streak', 0):.0f} 次"
+                            f"（持续 {_since}s）——若为目标主动下线可忽略；持续增长请检查目标状态"
+                        )
+            except Exception:  # noqa: BLE001 - 失联告警失败不影响心跳
+                audit_suppressed()
             flush_logs()
         except Exception:  # noqa: BLE001 - Heartbeat failure should not affect scanning
             audit_suppressed()
@@ -684,10 +716,45 @@ def _dump_hard_wall_snapshot(target: str, budget: float) -> str:
     try:
         import json as _json
 
-        from vulnclaw.ai.orchestration.orchestrator import snapshot_partial_findings
+        from vulnclaw.ai.orchestration.orchestrator import (
+            snapshot_partial_findings,
+            snapshot_pending_review,
+        )
         from vulnclaw.core.utils import _runtime_cache_dir
 
         _finds = snapshot_partial_findings()
+        # Round99: 台账条目（含 reason/hint/extra）随 partial 落盘，不再随进程死蒸发。
+        _pr_rows = snapshot_pending_review()
+        # Round83: 进程被硬墙钟 cancel 后 findings 可能已被阶段消费/清空（实测 partial 0 条
+        # 但命中漏斗账本有完整收敛账）。回读漏斗尾行注入账面披露——「0 条」不等于「没产出」。
+        _funnel_line = None
+        try:
+            _funnel_path = os.path.join(
+                _runtime_cache_dir(), "metrics", "finding_funnel.jsonl")
+            if os.path.exists(_funnel_path):
+                _tgt_norm = re.sub(r"[^A-Za-z0-9._-]+", "_", str(target or ""))
+                with open(_funnel_path, "r", encoding="utf-8", errors="replace") as _fh:
+                    _lines = _fh.readlines()
+                for _ln in reversed(_lines[-50:]):
+                    try:
+                        _row = _json.loads(_ln)
+                    except Exception:
+                        continue
+                    if _tgt_norm and _tgt_norm not in re.sub(
+                            r"[^A-Za-z0-9._-]+", "_", str(_row.get("target") or "")):
+                        continue
+                    _funnel_line = {
+                        "ts": _row.get("ts"),
+                        "engine_hits": _row.get("engine_hits"),
+                        "published": _row.get("published"),
+                        "report_findings": _row.get("report_findings"),
+                        "queued_for_verify": _row.get("queued_for_verify"),
+                        "stream_verified": _row.get("stream_verified"),
+                        "dropped": _row.get("dropped"),
+                    }
+                    break
+        except Exception:  # noqa: BLE001 - 账面披露失败不得影响 partial 落盘
+            _funnel_line = None
         _dir = os.path.join(_runtime_cache_dir(), "reports")
         os.makedirs(_dir, exist_ok=True)
         _host = re.sub(r"[^A-Za-z0-9._-]+", "_", str(target or "unknown"))
@@ -699,11 +766,27 @@ def _dump_hard_wall_snapshot(target: str, budget: float) -> str:
                 "reason": "hard_wall_clock",
                 "budget_s": budget,
                 "note": "进程级硬上限触发，本轮产出不完整（阶段/验证可能未跑完）；"
-                        "这些是当时已落地或待验证的条目，未经终稿收敛，不能当结论。",
+                        "这些是当时已落地或待验证的条目，未经终稿收敛，不能当结论。"
+                        "partial_findings 为空时以 funnel_ledger 账面为准（收敛产出已入账本/持久化）。",
                 "partial_findings": _finds,
+                "pending_review": _pr_rows,
+                "pending_review_note": (
+                    "台账条目含 reason/hint/extra 复核元数据；数量>0 时复核 AI 应"
+                    "逐条二次验证，不得静默丢弃。"
+                ),
+                "funnel_ledger": _funnel_line,
             }, fh, ensure_ascii=False, indent=2)
-        logger.warning(
-            "💾 [硬墙钟] 已落盘部分产出: %s（%d 条，未收敛）", _path, len(_finds))
+        if _finds:
+            logger.warning(
+                "💾 [硬墙钟] 已落盘部分产出: %s（%d 条，未收敛）", _path, len(_finds))
+        elif _funnel_line:
+            logger.warning(
+                "💾 [硬墙钟] 已落盘部分产出: %s（内存快照 0 条；漏斗账面 published=%s 条，"
+                "pending_review 台账 %s 条）", _path, _funnel_line.get("published"),
+                len(_pr_rows))
+        else:
+            logger.warning(
+                "💾 [硬墙钟] 已落盘部分产出: %s（0 条，未收敛）", _path)
         return _path
     except Exception as _e:  # noqa: BLE001 - 兜底落盘失败不得再抛
         try:
@@ -756,6 +839,72 @@ def _ensure_writable_tempdir() -> str:
     return _base
 
 
+
+
+# src-layout: src/vulnclaw/scan_main.py -> parent=vulnclaw -> parent=src -> parent=项目根
+_SCAN_ALIVE_SENTINEL = _P(__file__).resolve().parent.parent.parent / "_runtime_cache" / "scan_alive.json"
+
+
+def _write_scan_alive_sentinel() -> None:
+    """写入扫描进程存活哨兵（SIGKILL 缺口收口 2026-12-07）。
+
+    背景：扫描进程被 SIGKILL（任务管理器/外部 job_kill）时，_run_scan_with_exit_cleanup
+    的 finally 全部跳过，账本缺「终止事件」→ 对账器 I1/I2 把该轮当缺口。本哨兵在下次
+    扫描启动时被 _reap_stale_scan_sentinel 检测并补写 scan_abnormal_exit。
+    永不 raise：哨兵失败不得影响扫描主流程。
+    """
+    try:
+        _SCAN_ALIVE_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+        _SCAN_ALIVE_SENTINEL.write_text(
+            json.dumps({"pid": os.getpid(), "started_ts": round(time.time(), 3)}),
+            encoding="utf-8")
+    except Exception:  # noqa: BLE001 - 哨兵失败静默
+        pass
+
+
+def _clear_scan_alive_sentinel() -> None:
+    """正常收口后删除哨兵（只在 finally 内调用）。永不 raise。"""
+    try:
+        _SCAN_ALIVE_SENTINEL.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001 - 哨兵清理失败静默，绝不阻塞扫描收口（永不 raise）
+        pass
+
+
+def _reap_stale_scan_sentinel() -> None:
+    """下次扫描启动时收上次被杀扫描的账本缺口（SIGKILL 缺口收口 2026-12-07）。
+
+    哨兵存在 + 其中 pid 已死 ⇒ 上轮扫描被外部强杀（finally 全跳过）→
+    补写 ledger_emit("scan_abnormal_exit") 再清哨兵。永不 raise。
+    """
+    try:
+        if not _SCAN_ALIVE_SENTINEL.exists():
+            return
+        info = json.loads(_SCAN_ALIVE_SENTINEL.read_text(encoding="utf-8"))
+        pid = int(info.get("pid", 0))
+        started = float(info.get("started_ts", 0.0))
+        dead = False
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                # 进程存在；但若是**本进程复用 pid**（极小概率）则 started 不匹配自己
+                dead = (pid != os.getpid())
+            except OSError:
+                dead = True
+        if dead and started > 0:
+            try:
+                from vulnclaw.core.task_ledger import ledger_emit  # noqa: E402
+
+                ledger_emit(
+                    "scan_abnormal_exit", "NO_TASK_ID",
+                    detail={"reason": "stale_sentinel", "pid": pid,
+                            "started_ts": started,
+                            "reaped_ts": round(time.time(), 3)},
+                )
+            except Exception:  # noqa: BLE001 - 账本失败静默
+                pass
+        _clear_scan_alive_sentinel()
+    except Exception:  # noqa: BLE001 - 收割失败静默
+        pass
 async def _run_scan_with_exit_cleanup(args) -> None:
     """扫描主流程 + **进程退出级**会话收口（2026-09-19 资源泄漏收尾第二段）。
 
@@ -771,6 +920,7 @@ async def _run_scan_with_exit_cleanup(args) -> None:
 
     收口失败一律静默：绝不影响已产出的报告、退出码与 stdout。
     """
+    _write_scan_alive_sentinel()
     stop_evt = asyncio.Event()
     heartbeat = asyncio.create_task(_progress_heartbeat(stop_evt))
     try:
@@ -835,6 +985,7 @@ async def _run_scan_with_exit_cleanup(args) -> None:
             compact_runtime_artifacts(junk_max_age_h=0.5, live_grace_s=60)
         except Exception:  # noqa: BLE001 - Failure to clean up workpieces during exit period does not block process exit
             pass
+        _clear_scan_alive_sentinel()
 
 
 def _bounded_asyncio_run(coro, executor_shutdown_timeout: float = 10.0) -> None:
@@ -895,6 +1046,7 @@ def _bounded_asyncio_run(coro, executor_shutdown_timeout: float = 10.0) -> None:
 
 def main():
 
+    _reap_stale_scan_sentinel()
 
 
     parser = argparse.ArgumentParser(description="v100 限流感知版渗透测试系")

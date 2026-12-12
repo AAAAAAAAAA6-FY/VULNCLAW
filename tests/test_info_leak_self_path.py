@@ -52,7 +52,9 @@ def test_env_self_target_keeps_env_semantics(monkeypatch):
 
 def test_non_sensitive_target_keeps_legacy_base_plus_path(monkeypatch):
     urls = _urls(monkeypatch, "http://h:8090/index.html")
-    assert urls[0] == "http://h:8090/index.html/.git/HEAD"
+    # 族9b（2026-12-04）根页首扫占 urls[0]；legacy base+path 挂载语义仍必须在计划中
+    assert urls[0] == "http://h:8090/index.html"
+    assert "http://h:8090/index.html/.git/HEAD" in urls
 
 
 def test_relative_target_never_upgrades_scheme(monkeypatch):

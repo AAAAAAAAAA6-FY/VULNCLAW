@@ -124,7 +124,7 @@ class TestRetentionAndDestructionGuards:
         from vulnclaw.core.data_retention import retention_policy
 
         rolled = set(retention_policy()["rolled_targets"])
-        want = {"metrics/all.jsonl", "http_archive/all.jsonl", "logs/all.log"}
+        want = {"metrics/all.jsonl", "http_archive/all.jsonl", "logs/all.log", "logs/suppressed_exceptions.jsonl"}
         assert rolled == want, "滚动目标清单变了：%s" % sorted(rolled)
 
     def test_doomed_listing_matches_compactor_semantics(self):
@@ -614,3 +614,30 @@ class TestNvdAnonFallback:
         out = self._run_fetch(fake, "", monkeypatch)
         assert out == []
         assert fake.sent_headers == {}
+
+
+class TestSuppressedAuditRotation:
+    """Round73: suppressed_exceptions.jsonl 无限追加曾涨到 104MB——写侧体积轮转守卫。"""
+
+    def test_rotation_branch_exists_in_writer(self):
+        root = Path(__file__).resolve().parents[1]
+        src = (root / 'src' / 'vulnclaw' / 'core' / 'logger.py').read_text(encoding='utf-8')
+        # 轮转分支：64MB 阈值 + os.replace 改名（task_ledger 先例同款）
+        assert '64 * 1024 * 1024' in src, '体积阈值缺失'
+        assert 'os.replace(' in src, '轮转改名缺失'
+        # 双后缀修正：归档名应为 suppressed_exceptions.<ts>.jsonl（非 .jsonl.<ts>.jsonl）
+        assert '_SUPPRESSED_AUDIT_PATH.replace(".jsonl", "")' in src, '双后缀修正缺失'
+
+    def test_audit_suppressed_writes_and_returns_site(self, tmp_path, monkeypatch):
+        import vulnclaw.core.logger as lg
+        target = tmp_path / 'suppressed_exceptions.jsonl'
+        monkeypatch.setattr(lg, '_SUPPRESSED_AUDIT_PATH', str(target))
+        try:
+            raise ValueError('probe-r73')
+        except ValueError:
+            site = lg.audit_suppressed('unit.r73')
+        assert site == 'unit.r73'
+        data = target.read_text(encoding='utf-8').strip().splitlines()
+        assert len(data) == 1
+        ev = json.loads(data[0])
+        assert ev['type'] == 'ValueError' and 'probe-r73' in ev['message']

@@ -214,12 +214,13 @@ class TestCRLFLogForgeryGuard:
         from vulnclaw.engines.input_header_engines import CRLFEngine
         assert CRLFEngine()._has_log_forgery("[ERROR] System compromised")
 
+
     def test_header_injection_still_critical(self, monkeypatch):
         """头真被注入时仍必须报 Critical（收紧不得误杀真漏洞）。"""
         safe_headers = {"Content-Type": "text/html; charset=utf-8"}
         injected = dict(safe_headers)
         injected["X-Injected"] = "yes"
-        mod = self._patch(
+        mod = TestCRLFLogForgeryGuard._patch(
             monkeypatch,
             (200, "<html>ok</html>", injected),
         )
@@ -231,6 +232,128 @@ class TestCRLFLogForgeryGuard:
         # 这里只锁「不得把头注入降级成日志伪造」这一条，不强钉 Critical。
         if isinstance(res, dict):
             assert "日志伪造" not in str(res.get("type", "")), res
+
+
+# ============================================================
+# 3b) CRLFEngine —— R12-① 跨任务簇级等价预探（2026-12-12）
+# ============================================================
+class TestCRLFClusterEquivProbe:
+    """同 host+param 路径变体簇：首中登记 → 兄弟路径预探抑制 → 复现失败放行。
+
+    三条铁律各一条测试钉死（任何人改坏行为语义这里先红）：
+    ① 命中 payload 登记；② 预探复现 ⇒ 抑制且不再发全量 payload；
+    ③ 预探不复现 ⇒ 清登记 + 全量诚实探测照常产出。外加 settings 门与
+    None-payload 守卫。
+    """
+
+    @staticmethod
+    def _patch(monkeypatch, responses_by_url=None, default_resp=(200, "<html>ok</html>", {})):
+        import vulnclaw.engines.input_header_engines as mod
+        calls = {"n": 0, "urls": []}
+
+        async def _fake_async_get(url, session=None, headers=None, timeout=None,
+                                  no_retry=False, **kwargs):
+            calls["n"] += 1
+            calls["urls"].append(str(url))
+            for prefix, resp in (responses_by_url or {}).items():
+                if str(url).startswith(prefix):
+                    return resp
+            return default_resp
+
+        monkeypatch.setattr(mod, "async_get", _fake_async_get)
+        return mod, calls
+
+    def _reset_registry(self):
+        from vulnclaw.engines.input_header_engines import CRLFEngine
+        CRLFEngine._EQUIV_KNOWN.clear()
+
+    def test_hit_registers_payload_for_cluster(self, monkeypatch):
+        """同簇首路径真命中 ⇒ payload 进登记表，finding 照常产出。"""
+        self._reset_registry()
+        safe_headers = {"Content-Type": "text/html; charset=utf-8"}
+        injected = dict(safe_headers)
+        injected["X-Injected"] = "yes"
+        mod, calls = self._patch(
+            monkeypatch,
+            {"http://t1/a": (200, "<html>ok</html>", injected)},
+            default_resp=(200, "<html>ok</html>", dict(safe_headers)),
+        )
+        res = _run(mod.CRLFEngine().check(
+            "http://t1/a?x=1", "x",
+            (200, "<html>ok</html>", dict(safe_headers)), "x=1", None,
+        ))
+        assert isinstance(res, dict) and "响应拆分" in str(res.get("type", "")), res
+        from urllib.parse import unquote as _uq
+        from vulnclaw.engines.input_header_engines import CRLFEngine
+        assert ("t1", "x") in CRLFEngine._EQUIV_KNOWN, CRLFEngine._EQUIV_KNOWN
+        # 登记存原始编码形态（预探 decode 一次 = 原始命中同路径）；
+        # finding.payload 是解码后发送形态 —— 二者满足 decode-once 不变量。
+        assert _uq(CRLFEngine._EQUIV_KNOWN[("t1", "x")]) == res.get("payload")
+
+    def test_sibling_probe_replay_suppresses_full_scan(self, monkeypatch):
+        """兄弟路径预探复现 ⇒ 直接抑制，且请求数 == 1（不是全量 payload 表）。"""
+        self._reset_registry()
+        from vulnclaw.engines.input_header_engines import CRLFEngine
+        CRLFEngine._EQUIV_KNOWN[("t2", "x")] = "%0d%0aX-Injected: 1"
+        safe_headers = {"Content-Type": "text/html; charset=utf-8"}
+        injected = dict(safe_headers)
+        injected["X-Injected"] = "yes"
+        mod, calls = self._patch(
+            monkeypatch,
+            default_resp=(200, "<html>ok</html>", injected),
+        )
+        res = _run(mod.CRLFEngine().check(
+            "http://t2/b?x=1", "x",
+            (200, "<html>ok</html>", dict(safe_headers)), "x=1", None,
+        ))
+        assert res is None, res
+        assert calls["n"] == 1, calls
+        assert ("t2", "x") in CRLFEngine._EQUIV_KNOWN  # 登记保留
+
+    def test_probe_mismatch_clears_and_full_scan_runs(self, monkeypatch):
+        """预探不复现 ⇒ 清登记，全量诚实探测照常执行（兄弟路径可各自产出）。"""
+        self._reset_registry()
+        from vulnclaw.engines.input_header_engines import CRLFEngine
+        CRLFEngine._EQUIV_KNOWN[("t3", "x")] = "%0d%0aX-Injected: 1"
+        safe_headers = {"Content-Type": "text/html; charset=utf-8"}
+        mod, calls = self._patch(
+            monkeypatch,
+            default_resp=(200, "<html>ok</html>", dict(safe_headers)),
+        )
+        res = _run(mod.CRLFEngine().check(
+            "http://t3/c?x=1", "x",
+            (200, "<html>ok</html>", dict(safe_headers)), "x=1", None,
+        ))
+        assert ("t3", "x") not in CRLFEngine._EQUIV_KNOWN  # 清登记
+        assert calls["n"] > 1  # 全量 payload 探测真的跑了
+        # 干净响应下不应产出头注入 finding（诚实探测结论不受优化层影响）
+        assert not (isinstance(res, dict) and "响应拆分" in str(res.get("type", ""))), res
+
+    def test_setting_gate_off_disables_probe(self, monkeypatch):
+        """settings.crlf_equiv_skip=False ⇒ 预探整体旁路（登记也不写）。"""
+        self._reset_registry()
+        from vulnclaw.core.settings import settings as _settings
+        from vulnclaw.engines.input_header_engines import CRLFEngine
+        old = _settings.crlf_equiv_skip
+        _settings.crlf_equiv_skip = False
+        try:
+            safe_headers = {"Content-Type": "text/html; charset=utf-8"}
+            injected = dict(safe_headers)
+            injected["X-Injected"] = "yes"
+            mod, calls = self._patch(
+                monkeypatch,
+                {"http://t4/a": (200, "<html>ok</html>", injected)},
+                default_resp=(200, "<html>ok</html>", dict(safe_headers)),
+            )
+            res = _run(mod.CRLFEngine().check(
+                "http://t4/a?x=1", "x",
+                (200, "<html>ok</html>", dict(safe_headers)), "x=1", None,
+            ))
+            assert isinstance(res, dict), res
+            assert ("t4", "x") not in CRLFEngine._EQUIV_KNOWN
+        finally:
+            _settings.crlf_equiv_skip = old
+            self._reset_registry()
 
 
 # ============================================================

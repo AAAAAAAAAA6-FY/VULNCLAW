@@ -723,7 +723,7 @@ class JsLibraryCveEngine(BaseEngine):
             if key in seen:
                 continue
             seen.add(key)
-            hits.append((lib, version, cve or "CVE-待标注",
+            hits.append((lib, version, cve,
                          str(sig.get("vulnerable_below") or ""),
                          str(sig.get("severity") or "Medium")))
         return hits
@@ -831,7 +831,7 @@ class JsLibraryCveEngine(BaseEngine):
                     if key in seen:
                         continue
                     seen.add(key)
-                    hits.append((lib, version, cve or "CVE-待标注", below,
+                    hits.append((lib, version, cve, below,
                                   self._severity_for_cve(cve)))
             # retire.js 数据面（2026-11-25 接线）：与 vulnspec 检出合并，
             # 键 (lib, version, cve) 去重；数据文件缺失/解析失败 → 空，
@@ -896,17 +896,28 @@ class JsLibraryCveEngine(BaseEngine):
 
                 out: List[Dict] = []
                 for (lib, version, cve, below, severity) in hits:
+                    if cve:
+                        _type = f'前端组件漏洞（组件 · {cve}）：{lib} {version}'
+                        _ev = (
+                            f'{url} 暴露前端组件 {lib} {version}，低于安全版本 {below}，'
+                            f'命中 {cve}（已知组件 CVE）'
+                        )
+                        _sev = severity
+                        _cvss = 7.5 if severity == 'High' else (5.4 if severity == 'Medium' else 3.7)
+                    else:
+                        # CVE 抽不到：只作加固建议级事实，不再声称命中已知 CVE（防哑数据）
+                        _type = f'前端组件版本泄露（未匹配已知 CVE）：{lib} {version}'
+                        _ev = f'{url} 暴露前端组件 {lib} {version}，低于安全版本 {below}（未匹配已知 CVE，按加固建议处理）'
+                        _sev = 'Info'
+                        _cvss = 0
                     out.append({
                         'url': url,
                         'parameter': '',
-                        'type': f'前端组件漏洞（组件 · {cve}）：{lib} {version}',
-                        'severity': severity,
+                        'type': _type,
+                        'severity': _sev,
                         'engine_confidence': '高',
                         'confidence': 'medium',
-                        'evidence': (
-                            f'{url} 暴露前端组件 {lib} {version}，低于安全版本 {below}，'
-                            f'命中 {cve}（已知组件 CVE）'
-                        ),
+                        'evidence': _ev,
                         'recommendation': f'将 {lib} 升级到 {below} 或更高版本',
                         'remediation': f'升级 {lib} 至 {below}+，锁定依赖版本并用 SCA 持续监控 CVE',
                         'method': 'GET',
@@ -914,7 +925,7 @@ class JsLibraryCveEngine(BaseEngine):
                         'component_version': version,
                         'component_safe_version': below,
                         'component_cve': cve,
-                        'cvss': 7.5 if severity == 'High' else (5.4 if severity == 'Medium' else 3.7),
+                        'cvss': _cvss,
                     })
                 return out
 

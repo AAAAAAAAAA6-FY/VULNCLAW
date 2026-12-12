@@ -100,15 +100,45 @@ def key_from_task(task_data: dict, v2: bool = False) -> str:
     return bandit_key(target=target, param=param, engine=engine, channel=channel)
 
 
-def key_from_finding(finding: dict) -> str:
-    """从 finding 提取组合键（finding 里参数字段名是 parameter）。"""
+def key_from_finding(finding: dict, v2: bool = True) -> str:
+    """从 finding 提取组合键（finding 里参数字段名是 parameter）。
+
+    2026-12-07 Round14：默认 v2=True 激活可迁移键（v1 键含 target 永不
+    迁移，曾使 1088 条存量经验全卡 v1、v2 侧零样本 → dormant 回路死代码）。
+    finding 通常无 tech 字段 → tech 段空串 = 全局经验（dormant 回路按
+    设计消费空栈键）；命中侧与任务侧（key_from_task v2=True）共用 v2
+    键空间，hits/fails 才能在同一组合上累积。
+    """
     if not isinstance(finding, dict):
         return ""
-    target = finding.get("url") or ""
     param = finding.get("parameter") or finding.get("param") or ""
     engine = finding.get("engine") or finding.get("source") or ""
+    if v2:
+        tech = finding.get("tech") or ""
+        # Round24：family 维度激活——finding 通常不写 payload_family，但带 payload
+        # 原文；惰性调 classify_payload_family 补分类（engines.base 运行时必然已
+        # 载入，失败降级空串 = 全局经验，不回退 v1）。
+        _fam = str(finding.get("payload_family") or "")
+        if not _fam:
+            try:
+                _pl = str(finding.get("payload") or finding.get("attack_payload") or "")
+                if _pl:
+                    from vulnclaw.engines.base import classify_payload_family
+                    _fam = str(classify_payload_family(_pl) or "")
+            except Exception:  # noqa: BLE001 - 分类失败降级空 family
+                _fam = ""
+        return bandit_key_v2(tech=str(tech or ""), param=param, engine=engine,
+                             family=_fam,
+                             channel=str(finding.get("source") or ""))
+    target = finding.get("url") or ""
     return bandit_key(target=target, param=param, engine=engine)
 
+
+
+# 2026-12-07 Round18：save_state 死键淘汰上限——纯死键（0 hit）超过该数量时，
+# 按 fails 降序保留前 _MAX_DEAD_KEYS 条，其余丢弃（有产出键 hits>0 永不裁）。
+# 防止 state 文件随扫描次数无限膨胀（历史 1088 键/95KB，真实扫描 sqli 键会爆）。
+_MAX_DEAD_KEYS = 4000
 
 class ContextualBandit:
     """上下文多臂老虎机：按组合命中史调整任务优先级（线程安全）。"""
@@ -129,6 +159,8 @@ class ContextualBandit:
         self._rng = random.Random(seed if seed is not None else 0)
         self._reseed_counter = 0
         self._sampler = None
+        # Round39：零样本引擎探索保底——已发放过探索提权的引擎集合（每实例生命周期）
+        self._exploration_granted: set[str] = set()
         if self._state_path:
             self.load_state()
 
@@ -163,6 +195,64 @@ class ContextualBandit:
         with self._lock:
             return key in self._stats
 
+    def adjust_family_aware(self, base: int, key: str) -> int:
+        """Round25/26：family 维度感知的优先级调整。
+
+        v2 键 family 段激活（Round24）后，命中回注记的是 family 细分键，
+        失败回注（task 侧拿不到 payload）记的是空 family 键——同一组合的
+        hits/fails 分裂多键，只看空 family 键会把有产出的引擎降权。
+        本方法：family 空段的 v2 键一律聚合同 v2|tech|param|engine| 前缀
+        （任意 family/channel，含直接键自身）的 hits/fails 做 Thompson——
+        聚合经验回流优先级，细分键不再被 fail 键孤立；直接键样本同样计入
+        （Round26 语义升级：聚合含直接键，fail 多 hits 少的真烂引擎仍降权）。
+        """
+        if not self.enabled or not key:
+            return int(base)
+        if not key.startswith("v2|"):
+            return self.adjust(base, key)
+        parts = key.split("|")
+        if len(parts) < 5 or parts[4] != "":
+            return self.adjust(base, key)
+        _prefix = "|".join(parts[:4]) + "|"
+        with self._lock:
+            _hits = _fails = 0
+            for _k, _v in self._stats.items():
+                if _k.startswith(_prefix):
+                    _hits += int(_v.get("hits", 0) or 0)
+                    _fails += int(_v.get("fails", 0) or 0)
+        # Round31：engine 级回退聚合——param 段任务/命中天然不对齐（命中键 param=''，
+        # 任务键 param=真实参数名），tech 段两侧永不对称（finding 无 tech=空，task 有
+        # tech_provider 值），engine 段是键两侧唯一稳定对齐维度。4 段前缀聚合为空时
+        # 回退 v2|||engine| 前缀（tech/param 任意，含直接键），与 dormant 判定的
+        # engine 级聚合先例语义一致；聚合仍空才回原值。
+        if _hits + _fails <= 0:
+            _eng = parts[3] if len(parts) > 3 else ""
+            if _eng:
+                _eprefix = "v2|||" + _eng + "|"
+                for _k, _v in self._stats.items():
+                    if _k.startswith(_eprefix):
+                        _hits += int(_v.get("hits", 0) or 0)
+                        _fails += int(_v.get("fails", 0) or 0)
+        # Round76：v1 空间兜底——样本若写在 v1 键（target|param|engine）而消费走 v2 键，
+        # 上面两级聚合全空 → Thompson 不采样 → seed 差异消失（test_queue_determinism
+        # 定位）。v1 尾段==engine 的聚合作为最后一级回退，语义与 engine 级回退一致。
+        if _hits + _fails <= 0:
+            _eng = parts[3] if len(parts) > 3 else ""
+            if _eng:
+                for _k, _v in self._stats.items():
+                    if _k.endswith("|" + _eng):
+                        _hits += int(_v.get("hits", 0) or 0)
+                        _fails += int(_v.get("fails", 0) or 0)
+        if _hits + _fails <= 0:
+            return int(base)
+        st = {"hits": _hits, "fails": _fails}
+        if self._sampler is not None:
+            p = self._sampler(st["hits"] + 1, st["fails"] + 1)
+        else:
+            p = self._deterministic_beta(key, st["hits"], st["fails"])
+        offset = round((p - 0.5) * 2.0 * self._influence)
+        return max(1, min(10, int(base) + offset))
+
     def adjust(self, base: int, key: str) -> int:
         """决策：有策略记录按策略 action 调整，否则回退 Thompson 采样（clamp 1..10）。"""
         if not self.enabled or not key:
@@ -188,6 +278,46 @@ class ContextualBandit:
             p = self._deterministic_beta(key, hits, fails)
         offset = round((p - 0.5) * 2.0 * self._influence)
         return max(1, min(10, int(base) + offset))
+
+    def exploration_boost(self, key: str) -> int:
+        """Round39：零样本引擎探索保底（exploration floor，治偏科自我强化）。
+
+        病灶：纯 Thompson 只调有样本的组合——零样本引擎永远 base 优先级，
+        排队永远排在有经验引擎后面，永远拿不到第一个样本，永远学不起来
+        （偏科自我强化的机制根源）。
+
+        修法：v2 键按 engine 级聚合样本（与 adjust_family_aware 的 engine 级
+        回退同款前缀）为 **零** 时发放一次性探索提权 +1——每引擎每 bandit
+        实例只发一次（_exploration_granted 防重复），首个样本（hits 或 fails）
+        回注后聚合不再为零，Thompson 自然接管。方向：priority 大者先出队，
+        +1 提权让零样本引擎先跑起来拿样本。
+
+        fail-soft：任何异常/非 v2 键/空键 → 返回 0（零回归）。
+        """
+        try:
+            if not self.enabled or not key or not key.startswith("v2|"):
+                return 0
+            parts = key.split("|")
+            if len(parts) < 4 or not parts[3]:
+                return 0
+            _eng = parts[3]
+            with self._lock:
+                if _eng in self._exploration_granted:
+                    return 0
+                # engine 级聚合样本（tech/param 任意，与 Round31 回退语义一致）
+                _eprefix = "v2|||" + _eng + "|"
+                for _k in self._stats:
+                    if _k.startswith(_eprefix):
+                        return 0  # 有样本 → Thompson 已接管，不需要保底
+                    # Round76：v1 键（target|param|engine 尾段）的经验也算有样本——
+                    # 纯 fails 的引擎不该再拿探索保底（否则 floor 会抹平 Thompson 差异）
+                    _kp = _k.split("|")
+                    if _kp and _kp[-1] == _eng:
+                        return 0
+                self._exploration_granted.add(_eng)
+            return 1
+        except Exception:  # noqa: BLE001 - 探索保底绝不阻塞入队主流程
+            return 0
 
     def _deterministic_beta(self, key: str, hits: int, fails: int) -> float:
         """按 (key, hits, fails) 派生确定性 Beta 样本。
@@ -257,6 +387,25 @@ class ContextualBandit:
                     }
         return True
 
+    def _pruned_stats(self) -> int | None:
+        """死键淘汰（Round18）：0 命中键超过 _MAX_DEAD_KEYS 时裁掉最老的样本。
+
+        只裁纯死键（hits==0）；有产出键（hits>0）永不裁。返回淘汰条数
+        （0 = 无淘汰动作也返回 0？不——无淘汰返回 None，调用方据此决定是否打日志）。
+        内存 _stats 与落盘保持一致。
+        """
+        with self._lock:
+            dead = [(k, int(st.get("fails", 0) or 0))
+                    for k, st in self._stats.items()
+                    if int(st.get("hits", 0) or 0) == 0]
+            if len(dead) <= _MAX_DEAD_KEYS:
+                return None
+            # 按 fails 降序：失败样本越多的经验越有价值（确定该组合无效），优先保留
+            dead.sort(key=lambda x: -x[1])
+            drop = {k for k, _ in dead[_MAX_DEAD_KEYS:]}
+            for k in drop:
+                self._stats.pop(k, None)
+            return len(drop)
     def save_state(self) -> bool:
         """原子写状态（tmp + os.replace，避免半截文件）。"""
         if not self._state_path:
@@ -265,6 +414,10 @@ class ContextualBandit:
             p = Path(self._state_path)
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = p.with_suffix(p.suffix + ".tmp")
+            payload = self._pruned_stats()
+            if payload is not None:
+                logger.info(
+                    "[P3-⑤] bandit 状态淘汰：丢弃 %s 条纯死键（0 命中，保留上限 %s）", payload, _MAX_DEAD_KEYS)
             tmp.write_text(json.dumps({
                 "ts": round(time.time(), 3),
                 "stats": self.stats(),

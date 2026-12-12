@@ -23,6 +23,7 @@ def _run(args, cwd=ROOT):
     env["PYTHONIOENCODING"] = "utf-8"
     p = subprocess.run([sys.executable, "-P", SCRIPT] + args,
                        cwd=cwd, env=env, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
                        encoding="utf-8", errors="replace", timeout=180)
     return p.stdout + p.stderr
 

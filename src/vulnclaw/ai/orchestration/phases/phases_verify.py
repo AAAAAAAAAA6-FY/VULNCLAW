@@ -16,6 +16,7 @@ from vulnclaw.core.exploit_verify import SafeExploit, safe_verify_vulnerability
 from vulnclaw.ai.orchestration.evidence_pack import build_evidence_pack, _probe_summary
 import time as _time
 from vulnclaw.core.task_ledger import ledger_emit
+from vulnclaw.core.pending_review import HARD_PROOF_KEYS
 
 # ============================================================
 # ============================================================
@@ -185,6 +186,13 @@ def _local_rule_verify(self, vuln: Dict) -> str:
     base64_encoded —— 这些本身就是引擎侧响应内容规则匹配的结果），
     其次按 evidence 关键词分类匹配。返回命中的规则名，未命中返回空串。
     """
+    # R146 任务③: OOB 信号优先于一切关键词规则——oob_confirmed=True（回调
+    # 实锤）直接判 engine_oob_confirmed；oob_pending=True（已注入无回调）绝不
+    # 放行，返回空串交给 pending_review 桶（与 _confirm_oob_pending 降级口径一致）。
+    if vuln.get("oob_confirmed"):
+        return "engine_oob_confirmed"
+    if vuln.get("oob_pending"):
+        return ""
     if vuln.get("dir_listing") or vuln.get("file_read") or vuln.get("base64_encoded"):
         return "engine_structured_flag"
     if vuln.get("cmd_exec") or vuln.get("time_verified") or vuln.get("deser_confirmed"):
@@ -2482,6 +2490,29 @@ async def _verify_all_findings(self):
                 f"覆盖 {batch_items} 条，节省 {batch_items - batch_groups} 次 AI 调用"
             )
 
+        # R146 任务②: handoff 外部裁决回灌——上一轮移交包被外部 AI/人工裁决后，
+        # 结论作为**决定票**注入（命中即短路，不再烧 AI 投票）。settings.handoff_feedback
+        # 指向裁决 JSON；未配置/文件缺失/格式坏一律静默跳过（fail-open）。
+        try:
+            _fb_path = str(settings.handoff_feedback or "").strip()
+            if _fb_path:
+                from vulnclaw.core.handoff_feedback import load_handoff_verdicts, match_verdict
+                _verdicts = load_handoff_verdicts(_fb_path)
+                _fb_hits = 0
+                for _, _vuln in verify_items:
+                    if id(_vuln) in preset_ai:
+                        continue  # 批量 AI 已判定，外部裁决不覆盖新鲜结论
+                    _hit = match_verdict(_vuln, _verdicts)
+                    if _hit:
+                        preset_ai[id(_vuln)] = _hit
+                        _fb_hits += 1
+                if _fb_hits:
+                    logger.info(
+                        f"📥 [handoff-feedback] {len(_verdicts)} 条外部裁决注入 preset_ai，命中 {_fb_hits} 条 finding（本轮免 AI 投票）"
+                    )
+        except Exception as _fb_exc:  # noqa: BLE001 - 外部裁决回灌失败不影响验证主链
+            logger.debug(f"[handoff-feedback] 注入跳过: {_fb_exc}")
+
     verification_results = await asyncio.gather(
         *(verify_one(vuln, preset_ai.get(id(vuln))) for _, vuln in verify_items),
         return_exceptions=True
@@ -3344,10 +3375,9 @@ def _apply_final_review_gate(self) -> None:
             return
         _doubt_markers = ("待人工复核", "低优先级", "非漏洞", "预算已满",
                           "未确认", "无回显/无响应证据", "响应异常", "LLM 降级", "LLM降级")
-        _hard_proof = ("cross_confirmed", "cross_tool_confirmed",
-                       "exploited", "oob_confirmed", "oob_callback",
-                       # Engine-observed proof: re-read body carried the raw marker.
-                       "technical_confirmed", "browser_verified")
+        # 2026-12-08（Round108）：硬证据键上收为 core/pending_review.HARD_PROOF_KEYS
+        # 单一权威（gate 豁免与 build_entry 台账落盘共用，防双源漂移）。
+        _hard_proof = HARD_PROOF_KEYS
         downgraded = 0
         for f in self.findings:
             if f.get("verdict") == "pending_review":

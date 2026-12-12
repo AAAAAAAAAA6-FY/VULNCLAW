@@ -45,9 +45,8 @@ import urllib.request  # noqa: E402 - 刻意的 env/sys.path 前置之后再 imp
 import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-# 评测脚本只关心 P/R/F1：屏蔽 vulnclaw 导入期的 INFO 噪音，让结果一眼可读
-# （WARNING 及以上保留，异常仍可见）
-logging.disable(logging.INFO)
+# [R10.11] import 期不做全局 logging.disable（2026-12-11 corpus 事故：模块级
+# 副作用污染同进程其它用例的日志等级）。抑制移到 __main__ 入口，import 零副作用。
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -1478,6 +1477,7 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
 
 
 if __name__ == "__main__":
+    logging.disable(logging.INFO)  # 仅 CLI 直跑抑制 vulnclaw 导入期 INFO 噪音
     for _s in (sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):
             _s.reconfigure(encoding="utf-8", errors="replace")

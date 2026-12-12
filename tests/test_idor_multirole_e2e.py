@@ -284,3 +284,18 @@ def test_init_multi_role_calls_role_loader_before_browser_branch():
     assert lines["_load_role_cookie_files"] < lines["get_browser_cookies"], (
         "角色装载必须在浏览器 Cookie 分支之前"
     )
+
+def test_idor_url_semantic_alias_replaces_path_segment():
+    """t25 同步守卫：语义别名（uid/order_id 等）必须能替换路径段，不得掉进 query 分支。"""
+    from vulnclaw.engines.auth_idor_engines import IDOREngine
+    eng = IDOREngine()
+    ep = "http://h/api/profile/1"
+    # 语义别名 → 路径替换（t25 修复前 fallback 到 query 分支 = 替换失效）
+    assert eng._idor_url(ep, "uid", "2") == "http://h/api/profile/2"
+    assert eng._idor_url(ep, "order_id", "9") == "http://h/api/profile/9"
+    # 经典 id → 路径替换（原语义不变）
+    assert eng._idor_url(ep, "id", "3") == "http://h/api/profile/3"
+    # query 已含该 param → query 替换优先（原语义不变）
+    ep_q = "http://h/api/profile/1?uid=1"
+    assert "uid=2" in eng._idor_url(ep_q, "uid", "2") and eng._idor_url(ep_q, "uid", "2").endswith("/1?uid=2")
+

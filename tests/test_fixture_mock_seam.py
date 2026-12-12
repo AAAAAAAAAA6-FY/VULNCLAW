@@ -325,6 +325,7 @@ def test_module_imported_during_case_does_not_keep_zombie_mock():
         [sys.executable, "-P", "-c", _DEFERRED_IMPORT_PROBE, _ROOT],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         cwd=_ROOT, env=env, timeout=300,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert proc.returncode == 0, (
         "子进程探测失败：\nSTDOUT:\n%s\nSTDERR:\n%s"

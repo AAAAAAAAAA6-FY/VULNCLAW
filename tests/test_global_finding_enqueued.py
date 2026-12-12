@@ -202,7 +202,11 @@ class TestGlobalFindingEnqueued:
             f"3 条 finding 必须全部入队，实收 {len(orch._pending_verify)} 条")
         assert orch._notify_calls == [1, 1, 1], f"实收 {orch._notify_calls}"
         assert len(_queued_bumps(orch)) == 3, f"实收 {orch.funnel}"
-        assert ledger.runs == [(_TARGET, _ENGINE, 3)], f"实收 {ledger.runs}"
+        # 2026-12-11 R10.9：结果级补行只补**与基址 path 不同**的端点（基址 path
+        # 已由基址行覆盖，同点双记账被禁）。3 条 finding url 全为 target ⇒ path==基址
+        # ⇒ 只有一行基址汇总 record_run(findings=3)。
+        assert ledger.runs == [(_TARGET, _ENGINE, 3)], (
+            f"实收 {ledger.runs}")
 
     def test_check_only_fallback_findings_are_enqueued(self, monkeypatch):
         """check()-only 兜底路径（无 scan 覆写）产出的 finding 同样必须入队。"""

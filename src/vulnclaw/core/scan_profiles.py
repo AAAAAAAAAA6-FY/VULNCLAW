@@ -106,6 +106,10 @@ PRIORITY_P1: Tuple[str, ...] = (
     # and engine_allowlist_for() would silently filter it out of every scan
     # -- same structural hole as deep_chimera above.
     "cross_subdomain",
+    "redis_unauth",  # 2026-12-11 R10: read-only RESP probe (deep_chimera rationale)
+    # 2026-12-11 R10 收尾: Session-A 三引擎补注册 P1(它们早已在 FAST_COVERAGE
+    # 但漏了 P1, 违反 FAST_COVERAGE 每项必须 P1 契约, test_fast_profile_coverage 判红)
+    "schema_fuzz", "stored_param_chain", "second_order_injection",
 )
 
 #:
@@ -164,6 +168,9 @@ FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
     # 全部已在 PRIORITY_P1 且有 cost 条目（Round 2 补齐）。
     # depth=4 追加 ~189 请求 → fast 总计 540/2000。
     "api_security",
+        "schema_fuzz",
+    "stored_param_chain",
+    "second_order_injection",
     "api_version",
     "api_version_diff",
     "cross_subdomain",
@@ -199,6 +206,9 @@ FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
     # phishing_domain 1+3*4req，合计追加 ~22 请求，fast 总计 ~609/2000。
     "ad_enum",
     "phishing_domain",
+    # 2026-12-11 R10: redis_unauth read-only RESP probe (PING/INFO/DBSIZE),
+    # fast budget still far below 2000; registered in PRIORITY_P1.
+    "redis_unauth",
 )
 
 _P0_SET = frozenset(PRIORITY_P0)

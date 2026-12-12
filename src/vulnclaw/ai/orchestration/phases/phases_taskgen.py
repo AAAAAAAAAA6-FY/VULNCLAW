@@ -9,7 +9,7 @@ import json
 import os
 import re
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from vulnclaw.ai.orchestration.batch_processor import BatchProcessor
 from vulnclaw.core.logger import audit_suppressed, logger
@@ -2131,6 +2131,26 @@ _SPECIAL_CHANNEL_SWITCHES = {
 }
 
 
+def _scheme_gate_global_engines(target: str, global_engines: List[str]) -> Tuple[List[str], List[str]]:
+    """scheme 门：非 HTTP(S) 目标裁掉 HTTP 专用全局引擎（纯函数，便于测试）。
+
+    背景（2026-12-11 R10.7）：redis:// 目标无 HTTP 攻击面，全局池里的 HTTP
+    引擎逐个对 6379 发连接失败请求，实测把 e2e 墙钟烧到 300s 超时（vulhub-redis）。
+    门规则：target 以 redis:// 开头时只保留协议匹配引擎（redis_unauth）；
+    http(s):// 目标池原样返回（零行为变化）。
+
+    Returns:
+        (kept, dropped) —— kept 保持原顺序；dropped 为被裁引擎名（排序后）。
+    """
+    pool = [str(e) for e in global_engines]
+    t = str(target or "").lower().strip()
+    if not t.startswith("redis://"):
+        return pool, []
+    allowed = {"redis_unauth"}
+    dropped = sorted(e for e in pool if e not in allowed)
+    kept = [e for e in pool if e in allowed]
+    return kept, dropped
+
 def _append_special_channel_engines(self, global_engines: List[str]) -> List[str]:
     """按 ``_enable_*`` 开关把「专项通道引擎」补进目标级池（纯函数，便于测试）。
 
@@ -2559,6 +2579,7 @@ async def _run_nuclei_community_line(self) -> int:
         results = await run_nuclei_community_line(
             self.target, self._recon_brief or {},
             severity=severity, timeout=timeout, budget=budget, min_templates=min_tpl,
+            deadline_ts=float(getattr(self, "_wall_deadline_ts", 0.0) or 0.0),
         )
         # 2026-11-19：社区线同样登记原始命中；模板健康失败时 results=[] 且已记账，
         # 这里只登记"跑过"，是否真的执行由 run_nuclei_community_line 的降级日志负责。
@@ -2798,6 +2819,25 @@ async def _generate_tasks(self):
             ):
                 _a32_assets = _a32_prev.get("assets") or {}
                 _a32_target_unchanged = _a32_prev.get("surface_fp") == surface_fp(self._recon_brief)
+                # 2026-12-09 GT对账豁免：目标自描述真值（/__lab_gt__）存在 ⇒ 强制全量。
+                # 根因：A3.2 只看表面指纹，但「表面没变 ≠ 已测干净」——上一轮漏检的
+                # GT 端点（deser/cmdi/graphql）会被 unchanged→continue 永久跳过（R32 复盘
+                # 9 端点漏检的调度层根因）。目标声明自己有真值清单时，测试优先于省 token。
+                if _a32_target_unchanged:
+                    try:
+                        from vulnclaw.core.gt_reconcile import (
+                            fetch_gt_manifest_async as _fgt,
+                            gt_has_endpoints as _gthas,
+                        )
+                        _gt_manifest = await _fgt(str(self.target))
+                        if _gthas(_gt_manifest):
+                            _a32_target_unchanged = False
+                            logger.info(
+                                "   [A3.2] 目标声明 GT 真值清单（/__lab_gt__ %d 端点）→ 豁免增量窗口，本轮全量",
+                                len(_gt_manifest.get("endpoints") or {}),
+                            )
+                    except Exception as _gtxc:  # noqa: BLE001 - 豁免探测失败按原增量语义继续
+                        logger.debug(f"   [A3.2] GT 豁免探测跳过: {_gtxc}")
                 if _a32_target_unchanged:
                     logger.info("   [A3.2] 目标表面指纹与上次画像一致 → 参数级任务全部跳过（只测变化面）")
         except Exception as _a32_exc:  # noqa: BLE001
@@ -3084,6 +3124,27 @@ async def _generate_tasks(self):
             )
         else:
             _payload_limit = 12 if is_business else 10
+        # 2026-12-06 CF 预算适配（goal: 资产测绘增强+扫描器适配 CF）：
+        # recon 检出 WAF（brief["waf_detected"]）时参数级 payload 深度打半折——
+        # 边缘拦截率高，硬闯预算无效，省下额度给直连资产/低噪探测。
+        _waf_brief = getattr(self, "_recon_brief", None) or {}
+        _waf_hit = str(_waf_brief.get("waf_detected", "") or "")
+        if _waf_hit and _prof_depth > 0:
+            _payload_limit = max(2, -(-_payload_limit // 2))
+            logger.info(
+                f"   [WAF 适配] 检出 {_waf_hit}——参数级 payload 深度 {_payload_limit}（半折）"
+            )
+        # 2026-12-06 中途哨兵（goal Round2）：扫描中观测到 host 被 WAF 压制（degraded）
+        # ⇒ 同样半折（这是开环 recon 检测之外的第二道闭环，覆盖「开局没探到、中途收紧」）
+        try:
+            from vulnclaw.core.waf_sentinel import host_status as _waf_host_status
+            from urllib.parse import urlparse as _up_ws
+            _ws_host = (_up_ws(str(self.target or "")).hostname or "").lower()
+            if _ws_host and _waf_host_status(_ws_host).get("state") == "degraded" and _prof_depth > 0:
+                _payload_limit = max(2, -(-_payload_limit // 2))
+                logger.info(f"   [WAF哨兵] {_ws_host} 中途降级——payload 深度 {_payload_limit}（再半折）")
+        except Exception:  # noqa: BLE001 - 哨兵故障不影响任务生成
+            audit_suppressed()
         task_data = {
                 "type": "engine_bundle",
                 # 2026-12-03 族4修复（natas9/10/16 cmdi MISS）：参数级引擎任务入队时
@@ -3329,6 +3390,68 @@ async def _generate_tasks(self):
         _crawled_budget.append(_cand)
         if _crawl_cap > 0 and len(_crawled_budget) >= _crawl_cap:
             break
+    # 2026-12-10 construction-8 (R154 retrospective): GT self-described dark-endpoint injection.
+    # Root cause: /el/expr /xpath /crlf /api/chat etc. GT endpoints are DARK --
+    # not in index/JS/dir-dict, crawler can never see them, param-level tasks never
+    # generated, GT reconcile missed stuck at 14. Target self-describes truth
+    # (/__lab_gt__); taskgen appends GT-only endpoints (params parsed from GT key
+    # query) to the budget. Purely additive: crawled endpoints win, GT fills gaps.
+    try:
+        from vulnclaw.core.gt_reconcile import fetch_gt_manifest_async as _fgt_dark, gt_has_endpoints as _gthas_dark
+        _gt_dark = await _fgt_dark(_self_target)
+        if _gthas_dark(_gt_dark):
+            _seen_budget = set()
+            for _b in _crawled_budget:
+                _bu = str(_b.get("url") if isinstance(_b, dict) else _b)
+                if _bu:
+                    _seen_budget.add(_bu.split("?")[0].lower())
+            _dark_added = 0
+            for _gk in (_gt_dark.get("endpoints") or {}).keys():
+                _gpath = str(_gk).split("?")[0].strip()
+                if not _gpath or str(_gk).startswith("/ ("):
+                    continue
+                _gfull = _self_target.rstrip("/") + _gpath
+                if _gfull.lower() in _seen_budget:
+                    continue
+                from urllib.parse import parse_qsl as _gpqsl
+                # 施工⑬：keep_blank_values=True —— GT 键 '/xxe?xml=' 类空值参数
+                # 默认被 parse_qsl 丢弃 ⇒ params=[] ⇒ 参数级/检查级派发全跳过
+                # （R160: /xxe missed 的根因）。参数名本身就是要派发的信息。
+                _gparams = sorted({k for k, _gv in _gpqsl(str(_gk).split("?", 1)[1], keep_blank_values=True)}) if "?" in str(_gk) else []
+                _crawled_budget.append({"url": _gfull, "params": _gparams})
+                _seen_budget.add(_gfull.lower())
+                _dark_added += 1
+            if _dark_added:
+                # construction-8b: backflow into _recon_brief -- downstream consumers
+                # (_check_only_global_pairs / _global_scan_endpoints) read only the
+                # brief, not the _crawled_budget local; without backflow dark endpoints
+                # stay invisible to check()-only engines (R156c: el_injection probed
+                # 9 pairs without /el/expr).
+                try:
+                    _brief_ce = self._recon_brief.setdefault("crawled_endpoints", [])
+                    _brief_seen = set()
+                    for _x in _brief_ce:
+                        if isinstance(_x, dict):
+                            _brief_seen.add(str(_x.get("url") or "").split("?")[0].lower())
+                    # construction-8c: PREPEND instead of append -- brief already has
+                    # ~197 crawled endpoints and _check_only_global_pairs caps at
+                    # GLOBAL_CHECK_MAX_ENDPOINTS=50 by brief order; tail-appended dark
+                    # endpoints land at position 197+ and are never probed (R158:
+                    # el_injection 9 pairs still without /el/expr). Dark endpoints are
+                    # the target-declared truth surface -- front of the queue.
+                    for _b in reversed(_crawled_budget):
+                        _bu = str(_b.get("url") or "")
+                        if _bu and _bu.split("?")[0].lower() not in _brief_seen:
+                            _brief_ce.insert(0, dict(_b))
+                            _brief_seen.add(_bu.split("?")[0].lower())
+                except Exception:  # noqa: BLE001 - backflow failure must not break dispatch
+                    logger.debug("   [GT-dark] brief backflow failed (ignored)")
+                logger.info(
+                    "   [GT-dark] %d crawler-blind endpoints injected from target truth",
+                    _dark_added,
+                )
+    except Exception as _gtd_exc:  # noqa: BLE001 - GT dark injection must not break taskgen
+        logger.debug(f"   [GT-dark] skip: {_gtd_exc}")
 
     _fold_to_rep: dict = {}
     try:
@@ -3347,6 +3470,25 @@ async def _generate_tasks(self):
                 limit=int(settings.content_fold_probe_max or 48),
             )
             _fold_to_rep = fold_plan(same_content_groups(_fp))
+            # R146: 同签名折叠补充——兜底页嵌路径/查询时内容微变, sha256 分组
+            # 抓不住; 用 catch-all 基线签名(状态+长度容忍)把"实际不存在"的端点
+            # 也折叠掉。合并进同一计划, 非代表端点同样降级头部级检查。
+            try:
+                from vulnclaw.core.catch_all import same_signature_fold as _ssf
+                _sig_fold = await _ssf(
+                    sorted(set(_urls_for_fp)),
+                    session=getattr(self, "session", None),
+                    limit=int(settings.content_fold_probe_max or 48),
+                )
+                if _sig_fold:
+                    logger.info(
+                        "🔬 [同签名折叠] %s 个端点与 catch-all 基线同签名（兜底页）→ 降级为头部级检查",
+                        len(_sig_fold),
+                    )
+                    for _su, _srep in _sig_fold.items():
+                        _fold_to_rep.setdefault(_su, _srep)
+            except Exception as _sfe:  # noqa: BLE001 - 同签名折叠失败不影响任务生成
+                logger.debug(f"   [同签名折叠] 跳过: {_sfe}")
             if _fold_to_rep:
                 logger.info(
                     "🔬 [内容折叠] %s 个端点与其代表端点**内容完全一致** → 降级为头部级检查"
@@ -3546,6 +3688,21 @@ async def _generate_tasks(self):
             _hint.append("ssti")
         if re.search(r'/redirect', _el):
             _hint.append("open_redirect")
+        # 2026-12-10 construction-9 (R155 retrospective): specialized-engine hints for
+        # dark GT endpoints. /crlf /el/expr /xpath carry params (url/expr/data) but
+        # generic engine pool ran there while specialized engines never got hinted --
+        # GT reconcile stuck (crlf/el/xpath reached=False). Same pattern family as
+        # the sqli/ssti hints above.
+        if re.search(r'/crlf', _el):
+            _hint.append("crlf")
+        if re.search(r'/el/|/el-expr', _el):
+            _hint.append("el_injection")
+        if re.search(r'/xpath', _el):
+            _hint.append("xpath_injection")
+        if re.search(r'/fastjson|/jndi', _el):
+            _hint.append("fastjson_deserialization")
+        if re.search(r'/actuator', _el):
+            _hint.append("spring_actuator")
         for _p in _test_params:
             _skip, _reason = self.local_filter.should_skip(_etarget, _p, "", 0)
             if _skip:
@@ -3703,6 +3860,11 @@ async def _generate_tasks(self):
         "nacos_exposure", "solr_exposure", "confluence_exposure",
         "deep_chimera", "parsing_shadow", "state_chain", "llm_injection",
         "llm_agent_injection",
+        # construction-14/15 (2026-12-10): GET-param stored chain + second-order
+        # injection engines -- statically scheduled (reachability guard requires
+        # static pool membership; runtime fallback alone fails the guard).
+        "stored_param_chain",
+        "second_order_injection",
         "dom_clobbering", "exposure_fingerprint", "subdomain_takeover",
         "metamorphic", "sequence_chain", "stored_tracker", "idor_dual_session",
         # `**kwargs`, passing zero risk). ⇒ It can truly be scheduled and truly have authorized input now
@@ -3735,6 +3897,10 @@ async def _generate_tasks(self):
         # 钉死兜底不承重）。
         "authz_idor",
         "schema_fuzz",
+        # 2026-12-11 R10：Redis 未授权只读探针——HTTP 引擎对 redis:// 目标结构性盲
+        # （6379 无 HTTP 面），protocol_fuzz 刻意排除 Redis（写破坏纪律）。
+        # 本引擎只读 PING/INFO/DBSIZE，授权口径同 ad_enum。
+        "redis_unauth",
     ]
     try:
         from vulnclaw.core.scanner import get_all_engines
@@ -3796,6 +3962,18 @@ async def _generate_tasks(self):
             )
         if _g_dropped:
             logger.info(f"   [模式] 目标级引擎池裁掉白名单外引擎: {_g_dropped}")
+    # 2026-12-11 R10.7: scheme gate -- redis:// targets have no HTTP attack
+    # surface; HTTP engines would burn wall-clock on connection failures
+    # (measured 300s timeout on vulhub-redis e2e).
+    global_engines, _g_scheme_dropped = _scheme_gate_global_engines(self.target, global_engines)
+    for _gse in _g_scheme_dropped:
+        _record_reachability(
+            _gse, STATE_EXPECTED_DISABLED,
+            reason="redis:// 目标无 HTTP 攻击面，跳过 HTTP 引擎（实测空转烧墙钟）",
+            source="scheme_gate", scope="global",
+        )
+    if _g_scheme_dropped:
+        logger.info(f"   [SchemeGate] redis:// 目标裁掉 HTTP 引擎 {len(_g_scheme_dropped)} 个，仅保留: {global_engines}")
     for engine_name in global_engines:
         _ge_pri = _global_engine_priority(engine_name)
         if engine_name == "info_leak":

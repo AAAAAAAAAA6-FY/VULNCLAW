@@ -217,8 +217,10 @@ def test_recon_writes_recon_memory(monkeypatch):
     assert entry["success"] is True
     assert entry["target"] == "http://t/admin"
     assert entry["payload"] == "t"           # host
-    assert "nginx" in entry["evidence"]      # 技术栈进入 evidence
-    assert "PHP/7.4" in entry["evidence"]
+    # 2026-12-07：tech 规范化（_normalize_tech_token）后 evidence 存规范名——
+    # 'nginx/1.24.0'→'Nginx'、'PHP/7.4'→'PHP'（版本号剥离是设计语义）。
+    assert "nginx" in entry["evidence"].lower()      # 技术栈（规范名）进入 evidence
+    assert "PHP" in entry["evidence"]
 
 
 def test_recon_no_memory_attr_skips_write(monkeypatch):

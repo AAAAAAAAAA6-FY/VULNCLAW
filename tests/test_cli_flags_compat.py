@@ -381,8 +381,10 @@ def test_handoff_is_accepted_but_warns(capsys):
     fwd = _forwarded(["scan", "-t", "http://127.0.0.1:1", "--handoff"])
     assert fwd is not None
     assert "--handoff" not in fwd, "下游没有这个参数，绝不能转发"
+    # 2026-12-11：handoff 已接线（phases_report 自动导出移交包），提示从"未接线"
+    # 升级为"已生效"说明——同步断言（参数仍不转发下游）。
     err = capsys.readouterr().err
-    assert "未接线" in err
+    assert "已生效" in err and "未接线" not in err, err
 
 
 def test_dag_with_mode_default_is_a_conflict(capsys):

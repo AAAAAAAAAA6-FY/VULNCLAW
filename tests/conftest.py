@@ -256,6 +256,44 @@ def _reset_oob_globals():
 #     实证：test_endpoint_discovery_dedup 单跑 4 passed，全量跑 1 failed。
 #     与 _reset_oob_globals 同一类修法（模块级可变状态必须在用例间复位）。
 #     只清这一个字典，不动 http_dedup_enabled 等配置项（那是 monkeypatch 的职责）。
+# 12. aiohttp Unclosed client session stderr noise suppression (2026-12-11 R10.8).
+#     aiohttp ClientSession.__del__ prints to stderr via the loop exception handler;
+#     it pushes the pytest summary line out of view (root cause of swallowed
+#     grep summaries). Tests use asyncio.run all over, so per-fixture close is
+#     not feasible. Fix: global policy installs an exception handler on every
+#     new loop that demotes 'Unclosed client/connector/response' noise to debug;
+#     everything else keeps default behavior. Pure output-layer governance.
+import asyncio as _asyncio
+import warnings
+import logging as _logging
+
+_NOISE_PREFIXES = ("Unclosed client session", "Unclosed connector", "Unclosed response")
+_noise_logger = _logging.getLogger("vulnclaw.pytest.aiohttp_noise")
+
+
+class _NoiseFilterPolicy(_asyncio.DefaultEventLoopPolicy):
+    def new_event_loop(self):
+        loop = super().new_event_loop()
+
+        def _handler(loop, context):
+            msg = str(context.get("message", ""))
+            if msg.startswith(_NOISE_PREFIXES):
+                _noise_logger.debug("%s", msg)
+                return
+            loop.default_exception_handler(context)
+
+        loop.set_exception_handler(_handler)
+        return loop
+
+
+with warnings.catch_warnings():
+    # 2026-12-11 R10.8: Python 3.14 deprecates the policy API; the deprecation
+    # warning itself is noise in pytest output. Scoped suppression: applies only
+    # to this one-time policy installation, not to test code.
+    warnings.simplefilter("ignore", DeprecationWarning)
+    _asyncio.set_event_loop_policy(_NoiseFilterPolicy())
+
+
 @pytest.fixture(autouse=True)
 def _reset_http_dedup_cache():
     def _clr():

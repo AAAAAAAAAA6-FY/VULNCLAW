@@ -128,6 +128,7 @@ def test_helm_lint_when_available():
     proc = subprocess.run(
         [helm, "lint", CHART_DIR],
         capture_output=True, text=True, timeout=120,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert proc.returncode == 0, f"helm lint 失败:\n{proc.stdout}\n{proc.stderr}"
 
@@ -245,6 +246,7 @@ def test_kubectl_dry_run_when_available():
         render = subprocess.run(
             [kubectl, "kustomize", K8S_DIR],
             capture_output=True, text=True, timeout=120,
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
     except OSError as exc:
         # 2026-09-30 修（实测）：`shutil.which("kubectl")` 能命中，但本环境下真正执行会
@@ -259,6 +261,7 @@ def test_kubectl_dry_run_when_available():
     # 无集群环境下必然 "dial tcp 127.0.0.1:8080 refused" → 那属于环境缺失，跳过而非判失败。
     probe = subprocess.run(
         [kubectl, "cluster-info"], capture_output=True, text=True, timeout=30,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     if probe.returncode != 0:
         pytest.skip("无可用 k8s 集群，跳过 kubectl apply --dry-run（离线渲染校验已通过）")
@@ -266,5 +269,6 @@ def test_kubectl_dry_run_when_available():
     proc = subprocess.run(
         [kubectl, "apply", "-k", K8S_DIR, "--dry-run=client", "--validate=false", "-o", "yaml"],
         capture_output=True, text=True, timeout=120,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     assert proc.returncode == 0, f"kubectl apply -k --dry-run 失败:\n{proc.stdout}\n{proc.stderr}"

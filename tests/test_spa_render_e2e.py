@@ -234,7 +234,7 @@ def _ensure_renderer(monkeypatch) -> str:
         "- patchright（render_session.py:41-44 候选序首位）: %s\n"
         "- playwright: %s\n"
         "- 另注：scrapling 分支在 render_session.py:168 先于 :173 的 TEMP 重定向执行，"
-        "系统 %TEMP% 对驱动子进程不可写时 mkdtemp EPERM（本机已知外部限制，"
+        "系统 %%TEMP%% 对驱动子进程不可写时 mkdtemp EPERM（本机已知外部限制，"
         "见 conftest.py:20-45 同族记录）。" % (
             d["prod_error"] or "启动失败（异常被 :184-188 吞成 debug）",
             d["pr_error"] or "启动失败（异常被 :184-188 吞成 debug）",

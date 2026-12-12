@@ -331,6 +331,7 @@ class TestExitCodes:
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=SUBPROC_TIMEOUT,
             cwd=str(SCRIPTS.parent),
+            stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
         )
 
     def test_real_artifacts_self_consistent(self):

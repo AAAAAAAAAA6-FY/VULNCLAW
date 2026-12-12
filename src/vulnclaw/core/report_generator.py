@@ -10,6 +10,7 @@
 修复：JSON 序列化添加 default=str
 """
 
+import asyncio
 import datetime
 import json
 import os
@@ -23,6 +24,7 @@ from vulnclaw.core.finding_schema import (
     KIND_ADVISORY,
 )
 from vulnclaw.core.logger import logger
+from vulnclaw.config.settings import settings  # Round84: 执行摘要 AI 超时配置（此前模块级缺失，getattr 域内 NameError 被 fail-soft 吞）
 from vulnclaw.core.utils import ensure_scheme
 
 CONFIDENCE_ORDER = {"Critical": 0, "High": 1, "Medium": 3, "Low": 5, "Info": 7}
@@ -372,14 +374,20 @@ def ensure_risk_propagation(report_data) -> None:
         from vulnclaw.core.risk_propagation import propagate_risk
 
         data = dict(ag)
-        # 2026-12-02 RCA：networkx 2.6.3 的 node_link_graph 没有 edges=/link=
-        # 关键字（那是 3.x API），这里按 2.x 契约用 attrs 指定 link 键，
-        # 并把数据统一回 "links" 键（node_link_graph 2.x 默认读 attrs.link）。
         data.pop("stats", None)
-        if "edges" in data and "links" not in data:
-            data["links"] = data.pop("edges")
-        _attrs = {"link": "links", "source": "source", "target": "target"}
-        nxg = json_graph.node_link_graph(data, directed=True, attrs=_attrs)
+        # networkx 版本兼容：3.x 的 node_link_graph 用 edges= 关键字且默认读
+        # "edges" 键（无 attrs= 参数）；2.x 用 attrs= 且默认读 "link" 键。
+        # 先按 3.x 形态恢复（数据统一到 "edges" 键），TypeError 再回退 2.x 形态。
+        if "links" in data and "edges" not in data:
+            data["edges"] = data.pop("links")
+        try:
+            nxg = json_graph.node_link_graph(data, directed=True, edges="edges")
+        except TypeError:
+            _data2 = dict(data)
+            if "edges" in _data2 and "links" not in _data2:
+                _data2["links"] = _data2.pop("edges")
+            _attrs = {"link": "links", "source": "source", "target": "target"}
+            nxg = json_graph.node_link_graph(_data2, directed=True, attrs=_attrs)
         result = propagate_risk(nxg)
         if result.get("sources"):
             report_data["risk_propagation"] = result
@@ -898,6 +906,169 @@ def build_distribution(findings):
         "ranked_targets": ranked_targets,
     }
 
+async def ai_enhance_executive_summary(report_data):
+    """Round41b：执行摘要建议话术 LLM 化（可选增益，fail-soft）。
+
+    拿 build_executive_summary 的结构化骨架喂 LLM，重写 advice 为更贴合
+    目标上下文的人话建议；成功写回 report_data["_exec_summary_ai_advice"]，
+    build_executive_summary 消费该字段。任何失败静默（保持纯函数兜底）。
+    """
+    try:
+        from vulnclaw.ai.orchestration.decision_layers import three_layer_enabled
+        if not three_layer_enabled():
+            return None
+        from vulnclaw.ai.core import get_llm_client
+        client = get_llm_client()
+        if client is None or not hasattr(client, "ask"):
+            return None
+        skeleton = build_executive_summary(report_data)
+        if not skeleton.get("bullets") and not skeleton.get("advice"):
+            return None
+        import json as _json
+        _sk = {k: skeleton.get(k) for k in ("rating", "headline", "bullets", "advice", "coverage_note")}
+        _tgt = str((report_data or {}).get("target") or "未知目标")
+        prompt = (
+            "你是安全顾问，请基于以下扫描执行摘要骨架，把 advice 重写为 2-4 条更具体、"
+            "面向客户的人话处置建议（保留事实，不得夸大或虚构漏洞，不得新增未列出的漏洞；"
+            "结合目标上下文与 Top 问题类型给修复优先级理由）。\n"
+            + "目标: " + _tgt + "\n"
+            + "摘要骨架(JSON): " + _json.dumps(_sk, ensure_ascii=False) + "\n"
+            + '仅输出 JSON: {"advice": ["...", ...]}'
+        )
+        # Round84：LLM 调用加超时保护——挂起会拖死渲染段，被硬墙钟 cancel 后正式五件套缺失
+        _ai_timeout_s = float(settings.report_ai_summary_timeout_s or 30.0)  # 显式属性（getattr 兜底守卫）
+        raw = await asyncio.wait_for(
+            client.ask(prompt, temperature=0.2, max_tokens=600, usage_site="report:exec-summary"),
+            timeout=_ai_timeout_s,
+        )
+        if isinstance(raw, dict):
+            raw = raw.get("content") or raw.get("text") or ""
+        _txt = str(raw or "").strip()
+        _m = re.search(r"\{.*\}", _txt, re.S)
+        if not _m:
+            return None
+        _obj = _json.loads(_m.group(0))
+        _advice = _obj.get("advice")
+        if not isinstance(_advice, list):
+            return None
+        _clean = [str(x).strip()[:300] for x in _advice if str(x).strip()][:4]
+        if not _clean:
+            return None
+        report_data["_exec_summary_ai_advice"] = _clean
+        return _clean
+    except Exception as exc:  # noqa: BLE001 - AI 增强失败不阻断报告渲染
+        logger.debug(f"[ExecSummary] AI 建议增强失败（忽略）: {exc}")
+        return None
+
+def build_executive_summary(report_data):
+    """Round40：客户级执行摘要（人话风险画像）。
+
+    返回 dict：{"rating": 等级词, "headline": 一句话结论, "bullets": [...],
+    "advice": [...], "coverage_note": 覆盖诚实声明}。
+    纯函数、只读 report_data，不依赖渲染层；Markdown / HTML 各自消费。
+    """
+    vulns = normalize_vulns(report_data.get("vulnerabilities", []))
+    dist = build_distribution(vulns)
+    by_sev = dist["by_severity"]
+    _crit = int(by_sev.get("critical", 0) or 0)
+    _high = int(by_sev.get("high", 0) or 0)
+    _med = int(by_sev.get("medium", 0) or 0)
+    _low = int(by_sev.get("low", 0) or 0)
+    total = len(vulns)
+    # 风险评级（红橙黄绿四档）
+    if _crit > 0:
+        rating, grade = "紧急", "red"
+    elif _high > 0:
+        rating, grade = "高风险", "orange"
+    elif _med > 0:
+        rating, grade = "中风险", "yellow"
+    elif _low > 0:
+        rating, grade = "低风险", "green"
+    else:
+        rating, grade = "待定", "grey"
+    # 一句话结论（诚实双态：没发现≠没问题，按覆盖证据分流）
+    verified_n = len([v for v in vulns if v.get("verified") or v.get("reproduced")])
+    if total > 0:
+        headline = (
+            f"本次扫描共发现 {total} 个安全问题"
+            + (f"（其中 {verified_n} 个经技术验证复现）" if verified_n else "")
+            + f"：严重 {_crit}、高危 {_high}、中危 {_med}、低危 {_low}。"
+        )
+    else:
+        cov = _coverage_evidence(report_data)
+        if cov is not None and cov.get("clean_claim_allowed"):
+            headline = "本次扫描完整结束且未发现安全漏洞。"
+        else:
+            headline = (
+                "本次扫描未发现漏洞，但覆盖面未经证实（"
+                + _unproven_clean_reason(cov)
+                + "）⇒ 不构成「目标无安全问题」的结论。"
+            )
+        rating, grade = ("低风险", "green") if total == 0 and cov is not None and cov.get("clean_claim_allowed") else ("待定", "grey")
+    # 人话要点：Top 3 高危问题 + 一句影响
+    _IMPACT_HINTS = {
+        "sqli": "攻击者可能直接读取或篡改数据库内容",
+        "sql注入": "攻击者可能直接读取或篡改数据库内容",
+        "xss": "攻击者可在受害者浏览器中执行脚本、窃取会话",
+        "跨站脚本": "攻击者可在受害者浏览器中执行脚本、窃取会话",
+        "rce": "攻击者可能获得服务器命令执行权限",
+        "命令注入": "攻击者可能获得服务器命令执行权限",
+        "lfi": "攻击者可能读取服务器任意文件",
+        "ssrf": "攻击者可借服务器身份探测内网",
+        "文件上传": "攻击者可能上传恶意文件获得服务器控制权",
+    }
+    bullets = []
+    _seen_types = set()
+    for v in vulns:
+        vt = str(v.get("type") or "").strip()
+        if not vt or vt.lower() in _seen_types:
+            continue
+        _sev_l = str(v.get("severity") or "").strip().lower()
+        if _sev_l not in ("critical", "high"):
+            continue
+        _seen_types.add(vt.lower())
+        _impact = ""
+        _vt_l = vt.lower()
+        for _k, _txt in _IMPACT_HINTS.items():
+            if _k in _vt_l:
+                _impact = _txt
+                break
+        _vu = str(v.get("url") or "")
+        bullets.append(f"{vt}（{_sev_l}）@ {_vu}" + (f"——{_impact}" if _impact else ""))
+        if len(bullets) >= 3:
+            break
+    # 下一步建议
+    advice = []
+    if _crit or _high:
+        advice.append("优先处置严重/高危项：先复核证据再修复，修复后回归验证。")
+    if pending_n := len([v for v in vulns if _is_pending_review(v)]):
+        advice.append(f"有 {pending_n} 条待人工复核项，建议安全工程师逐条判别。")
+    if dist["ranked_targets"]:
+        _t0 = dist["ranked_targets"][0]
+        advice.append(f"问题最集中的资产是 {_t0['host']}（{_t0['count']} 项），建议从它开始排查。")
+    if not advice:
+        advice.append("本轮无高优先级动作；保持定期扫描节奏即可。")
+    # Round41b：AI 增益建议（渲染前由 ai_enhance_executive_summary 写回，纯函数只读消费）
+    _ai_advice = (report_data or {}).get("_exec_summary_ai_advice")
+    if isinstance(_ai_advice, list) and _ai_advice:
+        advice = [str(x) for x in _ai_advice if str(x).strip()] or advice
+    # Round47：加固建议（advisories）披露——separate_advisories 把「缺安全头/版本
+    # 泄露」等配置类 finding 分进 advisory 桶后，摘要只数 vulnerabilities，
+    # 客户看不到这批建议被单独记账了（信息丢失）。追加一条 advice + 返回计数，
+    # 无 advisory 时零字节变化。
+    _adv_n = int((report_data or {}).get("advisory_count") or 0)
+    if _adv_n:
+        advice.append(f"另有 {_adv_n} 条加固建议（缺安全头、版本泄露等配置类问题）已单独记账，见报告「加固建议」分区。")
+    # 覆盖诚实声明（单点收口措辞；账本缺失/不可信同样提示）
+    cov_note = ""
+    cov = _coverage_evidence(report_data)
+    if cov is None or not cov.get("clean_claim_allowed"):
+        cov_note = "⚠️ 覆盖声明：" + _unproven_clean_reason(cov)
+    return {"rating": rating, "grade": grade, "headline": headline,
+            "bullets": bullets, "advice": advice, "coverage_note": cov_note,
+            "advisories_count": _adv_n}
+
+
 def enrich_report(report_data):
     """SP17.4：为报告 dict 注入 distribution 与逐条 remediation_tier。
 
@@ -1073,6 +1244,8 @@ _SCHEDULE_NOT_EXECUTED_TAGS = {
     "ai_engine_blacklist": "engine_blacklist",
     # 2026-11-22 会话过期看门狗：host 判过期后被跳过的任务（报告可统计"N 个参数未测"）
     "session_expired": "session_expired",
+    # 2026-12-06 WAF 哨兵：host 降级后非 P0 引擎本轮延后（报告统计"WAF 压制下的覆盖盲区"）
+    "waf_deferred": "waf_deferred",
     "sp27_excluded": "excluded",
     "unknown_task_type": "unknown_task_type",
 }
@@ -1092,7 +1265,52 @@ def _read_task_ledger_events(ledger_path=None, since_ts=None):
         except Exception:  # noqa: BLE001 - Ledger module unavailable leads to no ledger data
             path = ""
     if not path or not os.path.exists(path):
-        return []
+        # Round45: 主文件可能已被轮转（本轮早期事件在分片里）——退而扫目录分片
+        _shards = _ledger_shard_files(path)
+        if not _shards:
+            return []
+        out = []
+        for _sp in _shards:
+            out.extend(_read_ledger_file_events(_sp, since_ts))
+        return out
+    # Round45: 主文件存在也检查同目录分片（轮转后本轮事件可能横跨主文件+分片）
+    _shards = _ledger_shard_files(path)
+    out = []
+    for _sp in _shards:
+        out.extend(_read_ledger_file_events(_sp, since_ts))
+    return out
+
+
+def _ledger_shard_files(main_path):
+    """Round45: 收集账本主文件+已轮转分片（task_events*.jsonl，按文件名时间戳升序）。
+    主文件不存在时只返回分片；目录扫描失败回退 [main_path] 单文件语义。
+    """
+    try:
+        import glob as _glob
+        if not main_path:
+            return []
+        d = os.path.dirname(main_path) or "."
+        pat = os.path.join(d, "task_events*.jsonl")
+        files = []
+        for f in _glob.glob(pat):
+            base = os.path.basename(f)
+            if base == "task_events.jsonl":
+                files.append(f)
+                continue
+            # 只收机械轮转分片 task_events.<纯数字>.jsonl——人工归档分片
+            # (historical/testdata/pre_fix/r32 等命名) 语义上是历史快照，
+            # 不属于任何一轮的连续账，混读会把数月前的事件算进本轮窗口。
+            stem = base[len("task_events."):-len(".jsonl")]
+            if stem.isdigit():
+                files.append(f)
+        files.sort()
+        return files
+    except Exception:  # noqa: BLE001
+        return [main_path] if main_path and os.path.exists(main_path) else []
+
+
+def _read_ledger_file_events(path, since_ts=None):
+    """Round45: 单文件流式读取账本事件（原 _read_task_ledger_events 读体抽出）。"""
     out = []
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -1215,9 +1433,12 @@ def build_schedule_budget_ledger(report_data=None, ledger_path=None, since_ts=No
             # 2026-11-22 会话过期：单列一项——它不是"预算耗尽"也不是"取消"，
             # 而是"登录态失效导致这些参数根本没测"，混进 skipped_other 会让人误读为已覆盖。
             "schedule_session_expired": not_executed.get("session_expired", 0),
+            # 2026-12-06 WAF 哨兵延后：与 session_expired 同理单列——是"WAF 拦截导致没测"，
+            # 不是预算取消；且不计入 skipped_other，避免覆盖数被误读。
+            "schedule_waf_deferred": not_executed.get("waf_deferred", 0),
             "schedule_skipped_other": sum(
                 n for tag, n in not_executed.items()
-                if tag not in ("cancelled", "timeout", "deadline_exhausted", "session_expired")
+                if tag not in ("cancelled", "timeout", "deadline_exhausted", "session_expired", "waf_deferred")
             ),
         },
         "schedule_phase_seconds": phase_seconds,
@@ -1751,7 +1972,20 @@ def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
         （如 findings/requests 式的"检出率"）—— 那正是让两账重新污染的入口。
     """
     rd = report_data if isinstance(report_data, dict) else {}
-    budget_ledger = build_schedule_budget_ledger(rd)
+        # Round45 (2026-12-07): 本轮窗口口径——账本是跨轮追加的，不设 since_ts 会把历史轮次的
+    # cancelled/deferred 也算进本轮账（数字随历史单调膨胀=调度账撒谎）。以报告 scan_time
+    # 为锚，回退 elapsed_seconds+300s 兜底覆盖整个扫描过程；解析失败回退全量（旧报告兼容）。
+    _since_ts = None
+    try:
+        import datetime as _dt
+        _st_raw = rd.get("scan_time")
+        if _st_raw:
+            _st = _dt.datetime.strptime(str(_st_raw), "%Y-%m-%d %H:%M:%S").timestamp()
+            _elapsed = float(rd.get("elapsed_seconds") or 0.0)
+            _since_ts = max(0.0, _st - _elapsed - 300.0)
+    except Exception:  # noqa: BLE001 - 窗口解析失败回退全量口径（诚实但不撒谎）
+        _since_ts = None
+    budget_ledger = build_schedule_budget_ledger(rd, since_ts=_since_ts)
     coverage_ledger = build_coverage_evidence_ledger(rd)
     try:
         from vulnclaw.core.coverage import get_coverage_ledger
@@ -1810,6 +2044,7 @@ def _render_dual_ledger_block(report_data) -> str:
         _cell('超时', not_exec.get('schedule_timeout', 0)),
         _cell('预算耗尽未执行', not_exec.get('schedule_deadline_exhausted', 0)),
         _cell('会话过期未测（登录态失效）', not_exec.get('schedule_session_expired', 0)),
+        _cell('WAF 延后未测（拦截降级）', not_exec.get('schedule_waf_deferred', 0)),
         _cell('总耗时（秒）', budget.get('schedule_total_elapsed_s', 0)),
     ]
     _ph = budget.get('schedule_phase_seconds') or {}
@@ -2258,12 +2493,59 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         vuln_section += (f'<p style="color:#666; font-style:italic;">... 共 {len(vulns) + _hidden} 个漏洞，'
                          f'仅显示前 {len(vulns)} 个。请查看 JSON 报告获取完整列表。</p>')
 
+    # Round40：客户级执行摘要（HTML 消费面）
+    try:
+        _exec = build_executive_summary(enhanced_report)
+        _grade_color = {"red": "#dc3545", "orange": "#fd7e14", "yellow": "#ffc107",
+                        "green": "#28a745", "grey": "#6c757d"}.get(_exec["grade"], "#6c757d")
+        _exec_parts = []
+        _exec_parts.append(
+            f"<div style='background:#fff; border:1px solid #e9ecef; "
+            f"border-left:6px solid {_grade_color}; border-radius:8px; "
+            f"padding:14px 18px; margin:16px 0;'>"
+        )
+        _exec_parts.append(
+            '<h2 style="margin:0 0 8px 0; font-size:20px;">🎯 执行摘要</h2>'
+        )
+        _exec_parts.append(
+            f"<p style=\"margin:4px 0; font-size:15px;\">"
+            f"<span style=\"background:{_grade_color}; color:#fff; "
+            f"padding:2px 10px; border-radius:12px; font-weight:bold;\">"
+            f"{html_escape.escape(_exec['rating'])}</span>&nbsp;&nbsp;"
+            f"{html_escape.escape(_exec['headline'])}</p>"
+        )
+        if _exec["bullets"]:
+            _li = "".join(
+                f"<li style=\"margin:6px 0;\">{html_escape.escape(_b)}</li>"
+                for _b in _exec["bullets"]
+            )
+            _exec_parts.append(
+                f'<ul style="margin:8px 0 4px 0; padding-left:20px;">{_li}</ul>'
+            )
+        _adv_li = "".join(
+            f"<li style=\"margin:6px 0;\">💡 {html_escape.escape(_a)}</li>"
+            for _a in (_exec["advice"] or [])
+        )
+        _exec_parts.append(
+            f'<ul style="margin:8px 0 4px 0; padding-left:20px;">{_adv_li}</ul>'
+        )
+        if _exec["coverage_note"]:
+            _exec_parts.append(
+                f"<p style=\"color:#856404; margin:8px 0 0 0;\">"
+                f"{html_escape.escape(_exec['coverage_note'])}</p>"
+            )
+        _exec_parts.append("</div>")
+        exec_summary_html = "".join(_exec_parts)
+    except Exception as _exec_e:  # noqa: BLE001 - 摘要失败不阻断报告主体
+        exec_summary_html = ""
+        logger.debug(f"执行摘要 HTML 生成失败（忽略）: {_exec_e}")
     lifecycle_block = _render_lifecycle_block(enhanced_report)
     poc_artifacts_html = _render_poc_artifacts_section(enhanced_report)
     source_attribution_html = _render_source_attribution_section(vulns)
-    dual_ledger_html = _render_dual_ledger_block(enhanced_report)
-    version_diff_html = _render_version_diff_block(enhanced_report)
-    scope_exempt_html = _render_scope_exemption_note(enhanced_report)
+    _adv_html = _render_advisories_section(enhanced_report)
+    dual_ledger_html = _render_dual_ledger_block(report_view)  # Round44 修复：enrich 写在 report_view（dict 拷贝），enhanced_report 原对象无 dual_ledger 键——双账卡恒空
+    version_diff_html = _render_version_diff_block(report_view)  # Round44 修复：enrich 写在 report_view，原对象无键——恒空
+    scope_exempt_html = _render_scope_exemption_note(report_view)  # Round44 修复：enrich 写在 report_view，原对象无键——恒空
     # 2026-11-19：noise_breakdown / queue_admission 必须出现在**人看到的** HTML 里，
     # 否则字段只对机器可见（JSON 有、页面无 ⇒ 读者仍把疑似当确认、把关闸当没发生）。
     evidence_quality_html = _render_evidence_quality_card(enhanced_report)
@@ -2370,6 +2652,8 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
 <div class="summary-card"><div class="number" style="color:#fd7e14">{manual_review_count}</div>待人工验证</div>
         </div>
 
+        {exec_summary_html}
+
         {evidence_quality_html}
         {judge_provenance_html}
         {queue_admission_html}
@@ -2424,6 +2708,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         </div>
         <div id="vulnList">{vuln_section}</div>
 
+        {_adv_html}
         {poc_artifacts_html}
 
         {source_attribution_html}
@@ -2690,6 +2975,27 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
             lines.append("> 豁免目标：" + "、".join(f"`{md_escape_inline(u)}`" for u in _urls_md))
         lines.append("")
 
+    # Round40：客户级执行摘要（人话风险画像，Markdown 消费面）
+    try:
+        _exec = build_executive_summary(report_data)
+        lines.append("## 执行摘要")
+        lines.append("")
+        lines.append(f"**整体评级：{_exec['rating']}**　|　{_exec['headline']}")
+        lines.append("")
+        if _exec["bullets"]:
+            lines.append("**需要优先关注的问题**：")
+            lines.append("")
+            for _b in _exec["bullets"]:
+                lines.append(f"- {md_escape_inline(_b)}")
+            lines.append("")
+        for _a in _exec["advice"]:
+            lines.append(f"- 💡 {md_escape_inline(_a)}")
+        if _exec["coverage_note"]:
+            lines.append("")
+            lines.append(f"> {md_escape_inline(_exec['coverage_note'])}")
+        lines.append("")
+    except Exception as _exec_e:  # noqa: BLE001 - 摘要失败不阻断报告主体
+        logger.debug(f"执行摘要生成失败（忽略）: {_exec_e}")
     # —— 攻击链候选区（2026-11-24 R10）：Markdown 消费面（候选≠漏洞随行）。
     _chains_md = report_data.get("attack_chain_candidates") or []
     if isinstance(_chains_md, list) and _chains_md:
@@ -2846,8 +3152,8 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         lines.append(reg)
         logger.info(f"📊 [回归基线] {reg.strip().splitlines()[-1]}")
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    from vulnclaw.core.utils import atomic_write_text as _awt_md  # 2026-12-08 atomic write (半截 md 会被下游 glob+mtime 误选, 同 test_output_persist_guards 口径)
+    _awt_md(output_path, "\n".join(lines))
 
     logger.info(f"📄 Markdown 报告已保存至 {output_path}")
 
@@ -3111,6 +3417,39 @@ def _tool_endorsement_badge(vuln: Dict) -> str:
             'border-radius:10px;background:#0b7285;color:#fff;font-size:12px;">'
             + '&nbsp;·&nbsp;'.join(parts) + '</span>')
 
+def _render_advisories_section(report_data: Dict) -> str:
+    """Round51: 「加固建议」分区——separate_advisories 分桶出的配置类 finding
+    （缺安全头/版本泄露等）在 HTML 明细区单列展示。无 advisory 时返回空串
+    （零字节变化），避免摘要引导客户去看不存在的分区。"""
+    import html as _html_escape
+    advs = (report_data or {}).get("advisories") or []
+    if not advs:
+        return ""
+    def _esc(t):
+        return _html_escape.escape(str(t if t is not None else ""))
+    rows = []
+    for a in advs:
+        a = a or {}
+        sev = _esc(a.get("severity") or "info")
+        typ = _esc(a.get("type") or "加固建议")
+        url = _esc(a.get("url") or "")
+        ev = _esc(a.get("evidence") or a.get("detail") or "")
+        rows.append(
+            '<div style="background:#f8f9fa;border-left:4px solid #17a2b8;'
+            'border-radius:6px;padding:10px;margin:8px 0;">'
+            + '<b>' + typ + '</b> '
+            + '<span style="display:inline-block;padding:1px 8px;border-radius:10px;'
+            'background:#17a2b8;color:#fff;font-size:12px;">' + sev + '</span> '
+            + ('<code style="color:#555;font-size:12px;">' + url + '</code> ' if url else '')
+            + ('<div style="color:#666;font-size:13px;margin-top:4px;">' + ev + '</div>' if ev else '')
+            + '</div>')
+    return (
+        '<h2 id="advisories">🛠️ 加固建议（' + str(len(advs)) + '）</h2>'
+        + '<p style="color:#666;font-size:13px;">以下为配置类加固建议（非漏洞），'
+        '已从漏洞明细分离单独记账。</p>'
+        + "".join(rows)
+    )
+
 def _render_source_attribution_section(vulns: List[Dict]) -> str:
     """R2-A S2: 来源汇总段（各来源检出数与占比）。全部无 source 时返回空串。"""
     import html as _html_escape
@@ -3289,8 +3628,8 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
             "shortDescription": {"text": "覆盖缺口通知（VULNCLAW 自有非规范 descriptor）"},
         } for nid in dict.fromkeys(n["descriptor"]["id"] for n in _notif)]
     if out_path:
-        with open(out_path, "w", encoding="utf-8") as f:
-            _json.dump(sarif, f, ensure_ascii=False, indent=2)
+        from vulnclaw.core.utils import atomic_write_text as _awt_sarif  # 2026-12-08 atomic write (同上)
+        _awt_sarif(out_path, _json.dumps(sarif, ensure_ascii=False, indent=2))
         logger.info("[SARIF] 已输出至 %s（executionSuccessful=%s%s）", out_path,
                     bool(_cov_ok), ("：" + _cov_why) if _cov_why else "")
     return sarif

@@ -1380,7 +1380,7 @@ async def _sandbox_local(cmd: List[str], timeout: int, stdin_text: Optional[str]
         _spawn_kwargs["creationflags"] = _creationflags
     proc = await asyncio.create_subprocess_exec(
         *cmd,
-        stdin=asyncio.subprocess.PIPE if stdin_text is not None else None,
+        stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,  # WinError 6/50: pytest capture 下 stdin=None 会继承失效句柄
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=_tool_child_env(env),
@@ -1749,6 +1749,7 @@ async def _run_passthrough(
         if capture:
             proc = await asyncio.create_subprocess_exec(
                 *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                stdin=asyncio.subprocess.DEVNULL,  # WinError 6/50: pytest capture 下 std 句柄失效
                 creationflags=creationflags, **proc_kwargs)
             try:
                 out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -1774,6 +1775,7 @@ async def _run_passthrough(
                 *argv,
                 stdout=fh if fh is not None else asyncio.subprocess.DEVNULL,
                 stderr=_sp.STDOUT if fh is not None else asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.DEVNULL,  # WinError 6/50: pytest capture 下 std 句柄失效
                 creationflags=creationflags, **proc_kwargs)
             return {"success": True, "returncode": None, "process": proc, "cmd": name}
     except BaseException:

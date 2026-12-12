@@ -66,6 +66,7 @@ def _run_cli(argv: list[str]) -> tuple[int, dict, str]:
         errors="replace",
         env=env,
         timeout=300,
+        stdin=subprocess.DEVNULL,  # WinError 6: pytest capture 下 std 句柄失效
     )
     payload: dict = {}
     out = proc.stdout or ""

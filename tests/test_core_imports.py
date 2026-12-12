@@ -522,8 +522,6 @@ class TestNoNewGetattrSettingsFallback:
     # here instead of forcing explicit attributes that would silently change
     # disable-behavior into hard-fail behavior.
     _BASELINE_NAMES = frozenset({
-        "mutation_stage_budget_requests",   # engines/base.py:1310 optional pool
-        "mutation_stage_budget_window_s",   # engines/base.py:1311 optional pool
     })
     # （原 304 名字基线全部作废：pydantic 字段一旦声明，实例属性恒存在 ⇒ 内联默认值是死代码，
     #   getattr(settings, "x", D) 与 settings.x 运行时**完全等价**，故可无损收敛。
@@ -2794,8 +2792,8 @@ class TestFullProfileGuard:
         want = set(prof.engines)
         keep = [n for n in registry if (not want or n in want)]
         assert set(keep) == set(registry), "空元组展开语义被破坏"
-        assert len(registry) == 101, (
-            f"ENGINE_REGISTRY 应为 101 个（2026-11-23 快照，schema_fuzz/authz_idor 认证态冲刺 +2），实际 {len(registry)}；"
+        assert len(registry) == 104, (
+            f"ENGINE_REGISTRY 应为 104 个（2026-12-11 R10 快照：+redis_unauth 真靶收编），实际 {len(registry)}；"
             "若引擎新增，请同步更新本断言与 full 档 description"
         )
 
@@ -2891,8 +2889,8 @@ class TestFullProfileGuard:
         # _GENERIC_ENGINES 里因此有 3 条重复项，91 项只有 88 个唯一引擎。
         # 2026-11-17: 90 -> 91 (form_post_probe) -> 92 (form_stored_xss); both
         # POST-chain engines are registered in PRIORITY_P1 and covered here.
-        assert len(_sp._GENERIC_ENGINES) == 92, (
-            f"_GENERIC_ENGINES 应为 92（2026-11-17 POST 链两引擎收编后快照），实际 {len(_sp._GENERIC_ENGINES)}"
+        assert len(_sp._GENERIC_ENGINES) == 96, (
+            f"_GENERIC_ENGINES 应为 96（2026-12-11 R10 快照：+redis_unauth +Session-A 三引擎 P1 补注册），实际 {len(_sp._GENERIC_ENGINES)}"
         )
         _SNAPSHOT = {
             # fast 档 2026-10-20 扩表：P0 13 项 + FAST_COVERAGE_ENGINES 7 项 = 20 项；
@@ -2921,7 +2919,23 @@ class TestFullProfileGuard:
                      "source_code_leak", "spring_actuator",
                      # 2026-11-17：POST 表单链两引擎进 fast 覆盖集（GT 实弹：
                      # 存储型 XSS 与登录认证绕过都只在 POST 面，GET 链结构性够不着）。
-                     "form_post_probe", "form_stored_xss"},
+                     "form_post_probe", "form_stored_xss",
+                     # 2026-12-07 快照锚更新（选项 A，Round36）：34 -> 80。
+                     # 归因：commit 1f67417 起的 fast 档扩表 waves 1-4 单向补齐
+                     # （prototype_pollution/info_leak/sequence_chain/api_version 等
+                     # 46 项，GT 归因扩表），MISSING=0 无删减，守卫本意=防删防改，
+                     # 快照锚到当前 80 项继续履行防删防改语义。
+                     "ad_enum", "api_security", "api_version", "api_version_diff", "auth_enumeration", "backup_file_leak", "cache_poison", "crlf",
+                     "cross_subdomain", "csrf", "css_exfiltration", "deep_chimera", "dns_rebinding", "dns_security", "dom_clobbering", "exposure_fingerprint",
+                     "fastjson_deserialization", "hpp", "http2_ws", "idor_dual_session", "info_leak", "jsonp_hijacking", "llm_agent_injection", "llm_injection",
+                     "mass_assignment", "mobile_api", "oauth", "password_reset", "phishing_domain", "prometheus_metrics", "prototype_pollution", "race_condition",
+                     "rate_limit", "request_smuggling", "security_headers", "sequence_chain", "session", "state_chain", "stored_tracker", "subdomain_takeover",
+                     "swagger_api_doc", "tls_security", "verb_tampering", "view_state", "web_cache_deception", "websocket_security",
+                     "redis_unauth",
+                     # 2026-12-11: schema_fuzz / second_order_injection / stored_param_chain
+                     # (Session-A engines present in FAST_COVERAGE_ENGINES since 2026-12-09;
+                     # snapshot anchor now catches up to the real profile, 81 -> 84).
+                     "schema_fuzz", "second_order_injection", "stored_param_chain"},
             "low-noise": {"sqli", "cmdi", "lfi", "ssrf", "deserialization",
                           "jwt", "xxe", "log4shell"},
             "oob": {"ssrf", "xxe", "log4shell", "fastjson_deserialization"},
@@ -3445,13 +3459,31 @@ class TestAiModelsEnvNotJsonMustNotCrash:
         env = dict(os.environ)
         env["AI_MODELS"] = raw_value
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        proc = subprocess.run(
-            [sys.executable, "-c", TestAiModelsEnvNotJsonMustNotCrash._PROBE],
-            cwd=str(root),
-            env=env,
-            capture_output=True,
-            timeout=300,
-        )
+        # 2026-12-07：Python 3.14 间歇性 WinError 6/50（进程内句柄噪声，Round91 定案）
+        # ——三次退避重试，与 tests/test_generated_reports_guard.py 同款治法。
+        import time as _time
+        _last = None
+        proc = None
+        for _attempt in range(6):
+            try:
+                # stdin=DEVNULL：pytest capture 下 GetStdHandle(STD_INPUT_HANDLE)
+                # 可能返回已失效句柄（WinError 6 根因），显式绕开 std 句柄继承。
+                proc = subprocess.run(
+                    [sys.executable, "-c", TestAiModelsEnvNotJsonMustNotCrash._PROBE],
+                    cwd=str(root),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=300,
+                )
+                break
+            except OSError as _e:
+                if getattr(_e, "winerror", None) not in (6, 50):
+                    raise
+                _last = _e
+                _time.sleep(0.5 * (_attempt + 1))  # 密度高峰 3 次不够（实测），6 次 × 0.5-3s
+        if proc is None:
+            raise _last
         # 刻意不用 text=True：本机 locale 是 GBK，而子进程会输出 UTF-8
         # （导入链里的 chromadb 中文 INFO 日志），用 text=True 会在读取线程里
         # 抛 UnicodeDecodeError('gbk')，让 stdout 变 None 而掩盖真正的判定。

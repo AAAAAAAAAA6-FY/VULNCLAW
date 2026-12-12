@@ -498,11 +498,16 @@ def test_labeled_metric_lines_are_detected():
 
 
 def test_builtin_judgement_still_detects_metrics_exposure():
-    """metrics 暴露的自研判定保留（引擎不因面板线存在而退场）。（重建版）"""
-    import subprocess
-    r = subprocess.run(['grep', '-rln', 'prometheus', 'src/vulnclaw/engines'],
-                       capture_output=True, text=True)
-    assert r.stdout.strip(), 'metrics 相关引擎应存在'
+    """metrics 暴露的自研判定保留（引擎不因面板线存在而退场）。（重建版）
+
+    2026-12-08（Round129）：原实现 subprocess.run(["grep", ...]) 依赖宿主 PATH 里的
+    grep.exe——MSYS 终端绿、纯 python/CI 环境直接 WinError 2。改为 pathlib 纯
+    python 内实现，断言语义不变（engines 目录下存在 prometheus 相关引擎）。
+    """
+    from pathlib import Path
+    engines = Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "engines"
+    hits = [f.name for f in engines.rglob("*.py") if "prometheus" in f.read_text(encoding="utf-8", errors="ignore")]
+    assert hits, 'metrics 相关引擎应存在'
 
 
 def test_degraded_paths_write_quality_snapshot():
