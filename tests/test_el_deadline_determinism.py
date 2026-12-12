@@ -12,6 +12,10 @@
 （settings.el_max_payload_attempts）为主判据；wall-clock 仅作兜底并按 100ms
 桶量化；实际判据写入 finding 的 el_budget_criterion 字段留痕。
 
+R14-B2（2026-12-13）：LDAPEngine.check 复刻同一三层预算（复用
+el_max_payload_attempts；wall-clock 兜底 100ms 量化；finding.ldap_budget_criterion
+留痕），下方 LDAP 用例与 EL 用例同构。
+
 本文件提供两类确定性证据：
 1. 注入固定 clock（假 monotonic，按请求计数推进）-- 收口请求次数逐次可断言；
 2. 同 fixture 两次执行 -- 请求 URL 序列与 finding 完全一致。
@@ -25,7 +29,7 @@ import time
 import pytest
 
 from vulnclaw.core.settings import settings
-from vulnclaw.engines.input_injection_engines import ELInjectionEngine
+from vulnclaw.engines.input_injection_engines import ELInjectionEngine, LDAPEngine
 
 _MOD = "vulnclaw.engines.input_injection_engines"
 _CLEAN = "expression page ok"
@@ -146,3 +150,65 @@ def test_el_same_fixture_two_runs_identical(monkeypatch):
             == json.dumps(results[1], sort_keys=True, ensure_ascii=False))
     assert results[0] is not None and results[0]["payload"] == "${7*'7'}"
     assert results[0]["el_budget_criterion"].startswith("attempt_cap[")
+
+
+# ---------------- R14-B2: LDAP 三层预算（与 EL 同构） ----------------
+
+
+def _ldap_pin(monkeypatch, stub):
+    """LDAP 定桩：换 async_get + 中和 WAF 探测（与 _pin 同构，引擎类不同）。"""
+    monkeypatch.setattr(_MOD + ".async_get", stub, raising=False)
+
+    async def _no_waf(self, *a, **k):
+        return None
+
+    monkeypatch.setattr(LDAPEngine, "detect_waf", _no_waf, raising=False)
+    monkeypatch.setattr(LDAPEngine, "try_waf_bypass", _no_waf, raising=False)
+    return stub
+
+
+def _run_ldap_check(stub, deadline=None):
+    engine = LDAPEngine()
+    kwargs = {}
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    return asyncio.run(engine.check(
+        url="http://t.local/ldap?user=1", param="user",
+        normal_resp=(200, "clean page", {}),
+        parsed_query="user=1", session=None, **kwargs))
+
+
+def test_ldap_same_fixture_two_runs_identical(monkeypatch):
+    """同 fixture 两次执行：请求 URL 序列与 finding 逐字段相等（确定性总验收）。"""
+    monkeypatch.setattr(settings, "el_max_payload_attempts", 48, raising=True)
+    bodies = ["clean page", "clean page", "javax.naming exception occurred"]
+    runs = []
+    for _ in range(2):
+        stub = _ldap_pin(monkeypatch, _SeqGet(200, bodies))
+        result = _run_ldap_check(stub)
+        runs.append({"urls": list(stub.urls), "result": result})
+    assert runs[0]["urls"] == runs[1]["urls"], "两次执行的请求序列必须一致"
+    assert (
+        json.dumps(runs[0]["result"], sort_keys=True, ensure_ascii=False)
+        == json.dumps(runs[1]["result"], sort_keys=True, ensure_ascii=False)
+    ), "同 fixture 双跑 finding 必须逐字段相等"
+
+
+def test_ldap_attempt_cap_truncates_payload_loop(monkeypatch):
+    """cap=3、全程无命中：恰好 3 次请求后确定性截断（复刻 EL 边界语义）。"""
+    monkeypatch.setattr(settings, "el_max_payload_attempts", 3, raising=True)
+    stub = _ldap_pin(monkeypatch, _SeqGet(200, ["clean page"]))
+    result = _run_ldap_check(stub)
+    assert stub.calls == 3, f"cap 边界应恰好截断在 3 次请求，实际 {stub.calls}"
+    assert result is None
+
+
+def test_ldap_finding_records_budget_criterion(monkeypatch):
+    """首 payload 即命中：照常出 finding 且 ldap_budget_criterion 审计字段存在。"""
+    monkeypatch.setattr(settings, "el_max_payload_attempts", 48, raising=True)
+    stub = _ldap_pin(monkeypatch, _SeqGet(200, ["javax.naming exception occurred"]))
+    result = _run_ldap_check(stub)
+    assert result is not None, "cap 内命中必须照常产出 finding"
+    assert result["payload"] == "*"
+    assert result["ldap_budget_criterion"] == "attempt_cap[48]"
+    assert result["type"].startswith("LDAP注入")

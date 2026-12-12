@@ -519,9 +519,37 @@ class LDAPEngine(BaseEngine):
         if is_static:
             payloads = payloads[:10]
 
-        for payload, desc in payloads:
-            if _deadline is not None and time.monotonic() >= float(_deadline):
-                self.log_debug(f"预算耗尽（{param}），提前收口并返回已确认结果")
+
+        # 2026-12-13 (R14-B2 LDAP deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check). Legacy criterion was bare wall-clock
+        # (time.monotonic() >= deadline); its cutoff drifted across rounds with bundle
+        # semaphore wait and QPS throttling. New criterion: a deterministic attempt
+        # cap (settings.el_max_payload_attempts, shared with EL - no LDAP-specific
+        # settings key introduced this round) decides how many payloads run; the
+        # wall-clock deadline stays only as a fallback and is quantized to 100ms
+        # buckets so identical inputs yield identical cutoff points. The criterion
+        # actually used is recorded in the finding's ldap_budget_criterion field.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+
+        for _loop_idx, (payload, desc) in enumerate(payloads):
+            if _attempt_cap > 0 and _loop_idx >= _attempt_cap:
+                self.log_debug(
+                    f"LDAP budget exhausted deterministically ({param}): "
+                    f"{_loop_idx}/{_attempt_cap} payloads attempted"
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(
+                    f"LDAP wall-clock budget exhausted (100ms-quantized, {param})"
+                )
                 break
             if compliant:
                 await asyncio.sleep(0.3)
@@ -570,6 +598,7 @@ class LDAPEngine(BaseEngine):
                         'severity': 'High',
                         'engine_confidence': '高',
                         'evidence': evidence,
+                        'ldap_budget_criterion': _budget_criterion,
                         'recommendation': '对用户输入进行 LDAP 过滤，使用安全查询函数'
                     }
 
