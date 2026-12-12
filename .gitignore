@@ -249,6 +249,10 @@ docs/reports/CAPABILITY_LIVENESS.md
 # 且原文写 wall-clock。归 B 类机器快照：git rm --cached 移出跟踪，
 # 改由 `python scripts/ctf_benchmark.py` 按需本地生成。
 docs/reports/CTF_BENCHMARK_RESULT.md
+# 2026-12-13 R13 收尾新增：bandit_state_audit.json 写 wall-clock（generated_at），
+# 且内容取决于本机 _runtime_cache/rl_bandit_state.json 学习状态（键数/hits 随每轮扫描变）
+# ⇒ 归 B 类机器快照：git rm --cached 移出跟踪，按需 bandit_state_audit.py --json 重生成。
+docs/reports/bandit_state_audit.json
 
 # 2026-10-25 第三方二进制目录（体积大且可从上游重下，不入库）
 thirdparty/ZAP_*/

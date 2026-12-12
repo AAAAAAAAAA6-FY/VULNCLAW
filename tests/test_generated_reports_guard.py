@@ -200,6 +200,13 @@ _MACHINE_SNAPSHOTS = {
         "而干净的 `--md` 输出只有 36 行 ⇒ 入库那份连生成方式都不统一 "
         "⇒ 移出 git 跟踪，改由 scripts/capability_liveness_sweep.py --md 按需生成。"
     ),
+    "bandit_state_audit.json": (
+        "2026-12-13 R13 收尾补登记：实测 Round18（2026-12-07）入库版与本次重生成版 generated_at "
+        "必不相同（wall-clock 时间戳），且内容完全取决于本机 _runtime_cache/rl_bandit_state.json "
+        "运行时学习状态（实测 total_keys/hits/fails 随每轮真实扫描变化）⇒ 与仓库内容无关，"
+        "入库等于让 git 长期携带一份读到时已经是错的数字；移出跟踪，"
+        "按需 python scripts/bandit_state_audit.py --json 本地重生成。"
+    ),
 }
 
 # --- C 类：人工撰写 -----------------------------------------------------------

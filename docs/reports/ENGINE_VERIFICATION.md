@@ -42,7 +42,7 @@
 | dns_security | DnsSecurityEngine | scan+check | 已验证（fixture+测试引用） | dns_security.yaml | test_core_imports.py, test_engines_core.py, test_engines_offline_oracle.py 等 |
 | dom_clobbering | DOMClobberingEngine | scan+check | 已验证（fixture+测试引用） | dom_clobbering.yaml | test_core_imports.py, test_fast_profile_coverage.py, test_gt_mapping_real_names.py 等 |
 | dotnet_deserialization | DotNetDeserializationEngine | scan+check | 已验证（fixture+测试引用） | dotnet_deserialization.yaml | test_core_imports.py, test_core_registry.py, test_deser_reflection_guard.py 等 |
-| el_injection | ELInjectionEngine | check | 已验证（fixture+测试引用） | el_injection.yaml | test_core_imports.py, test_engine_priority_registry.py, test_engines_core.py 等 |
+| el_injection | ELInjectionEngine | check | 已验证（fixture+测试引用） | el_injection.yaml | test_core_imports.py, test_el_deadline_determinism.py, test_engine_priority_registry.py 等 |
 | exposure_fingerprint | ExposureFingerprintEngine | scan+check | 已验证（fixture+测试引用） | exposure.yaml | test_core_imports.py, test_engines_core.py, test_fast_profile_coverage.py 等 |
 | fastjson_deserialization | FastjsonDeserializationEngine | check | 已验证（fixture+测试引用） | fastjson.yaml, oob_mock_fastjson_negative.json, oob_mock_fastjson_positive.json | test_core_imports.py, test_engine_priority_registry.py, test_engines_core.py 等 |
 | file_upload | FileUploadEngine | scan+check | 已验证（fixture+测试引用） | file_upload.yaml | test_ai_plan_and_dom.py, test_benchmark_eval.py, test_core_imports.py 等 |

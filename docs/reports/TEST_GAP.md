@@ -12,8 +12,8 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**645** 个
-- 测试函数：**8880** 个
+- 测试文件：**649** 个
+- 测试函数：**8930** 个
 - 引擎总数：**104** ｜ 有测试提及（AST 口径）：**104** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 - 深度缺口（严格口径）：**17** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
@@ -104,6 +104,7 @@
 | test_s1_deep_react.py | 29 |
 | test_target_capacity_probe.py | 29 |
 | test_chain_no_dead_branch.py | 28 |
+| test_dedupe_core.py | 28 |
 | test_engines_offline_oracle.py | 28 |
 | test_evidence_rules.py | 28 |
 | test_mobile_static_depth.py | 28 |
@@ -157,7 +158,6 @@
 | test_budget_wiring.py | 21 |
 | test_chain_planner.py | 21 |
 | test_community_nuclei.py | 21 |
-| test_dedupe_core.py | 21 |
 | test_false_positive_guards.py | 21 |
 | test_identity_pairs.py | 21 |
 | test_oob_interactsh_offline.py | 21 |
@@ -266,6 +266,7 @@
 | test_sandbox_runner.py | 14 |
 | test_ssrf_oracle_honesty.py | 14 |
 | test_tool_governance.py | 14 |
+| test_auth_session_pool.py | 13 |
 | test_batch_proc.py | 13 |
 | test_cache_deception_guard.py | 13 |
 | test_chain_info_echo_signal.py | 13 |
@@ -292,6 +293,7 @@
 | test_taskgen_crawl_bundle_cap.py | 13 |
 | test_tool_triage.py | 13 |
 | test_transport_sentinel_guard.py | 13 |
+| test_turbo_profile.py | 13 |
 | test_unit_rate_limiter.py | 13 |
 | test_verify_loop_fixes.py | 13 |
 | test_credential_session_pool.py | 12 |
@@ -333,6 +335,7 @@
 | test_noparam_dispatch.py | 11 |
 | test_param_pool_backfill.py | 11 |
 | test_phase_timings_nondag.py | 11 |
+| test_review_triage.py | 11 |
 | test_seclists_wiring.py | 11 |
 | test_session_watchdog.py | 11 |
 | test_sp16_graph.py | 11 |
@@ -516,6 +519,7 @@
 | test_deadfix_p23.py | 6 |
 | test_dom_xss_static_signal.py | 6 |
 | test_e32_diff_cli.py | 6 |
+| test_el_deadline_determinism.py | 6 |
 | test_endpoint_param_chain.py | 6 |
 | test_eval_infra_p210.py | 6 |
 | test_evidence_source_contract.py | 6 |
