@@ -188,6 +188,13 @@ def deterministic_dedupe(findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str,
                 "folded_paths": _grp["folded_paths"],
                 "fold_reason": "path_variant_cluster",
             })
+    # 2026-12-13 (R13-③): 跨端点同签名折叠 —— 端点无关签名（type+method+param+
+    # description+rule）跨多端点重复的簇，主列表折叠为 1 条代表项（folded_endpoints
+    # 清单），明细进 ambiguous（fold_reason=signature_variant_cluster）不丢信息。
+    sig_threshold = _signature_fold_threshold()
+    if sig_threshold >= 2:
+        kept, _sig_folded = _fold_signature_groups(kept, sig_threshold)
+        ambiguous.extend(_sig_folded)
     return kept, ambiguous
 
 
@@ -221,6 +228,129 @@ def _fold_threshold() -> int:
         return int(_settings.dedupe_fold_path_min_variants or 5)
     except Exception:  # noqa: BLE001 - 配置读取失败按默认开（该开关只影响合并口径）
         return 5
+
+
+def _signature_fold_threshold() -> int:
+    """跨端点签名折叠阈值（settings 读取；异常兜底为默认 3，永不影响主流程）。"""
+    try:
+        from vulnclaw.core.settings import settings as _settings
+        if not bool(_settings.dedupe_fold_endpoint_signature):
+            return 0
+        return int(_settings.dedupe_fold_signature_min_variants or 3)
+    except Exception:  # noqa: BLE001 - 配置读取失败按默认开（该开关只影响报告可读性）
+        return 3
+
+
+def _fold_signature_groups(
+    kept: List[Dict[str, Any]], min_variants: int
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """跨端点同签名折叠（2026-12-13 R13-③，硬墙实测 43 条 CRLF-Cookie Critical 洪水实证）。
+
+    与 _fold_path_variants 互补：R11 折叠「同 host+type+method+param 仅 path 不同」
+    的同端洪水；本函数折叠「签名相同但端点不同」的跨端洪水 —— 同一 finding 签名
+    （端点无关部分全同）在多个端点重复出现时是「同一漏洞 + 一份受影响面清单」，
+    主报告只保留 1 条代表项，端点清单挂 folded_endpoints。
+
+    判据（宁缺勿滥）：type + method + parameter + description + rule 端点无关部分
+    全同（rule 从 rule_id/rule_name/rule_hit/rule_match/matched_rule/signature_id/
+    local_rule/template/template_id/nuclei_template 中取首个非空；description 归一化
+    折叠空白后参与签名），同签名条数 >= min_variants。
+    折叠产物：代表条目挂 folded_count / folded_endpoints（URL 有序去重清单），
+    整簇进 ambiguous（fold_reason=signature_variant_cluster）供报告明细层备查，
+    不丢任何条目信息；簇内若含 R11 折叠代表（folded_count>1），folded_count 按
+    代表条目实际承载条数累加（嵌套折叠不重复计数）。
+    """
+    clusters: Dict[str, List[Dict[str, Any]]] = {}
+    for f in kept:
+        if not isinstance(f, dict):
+            continue
+        rule = ""
+        for _rk in ("rule_id", "rule_name", "rule_hit", "rule_match", "matched_rule",
+                    "signature_id", "local_rule", "template", "template_id",
+                    "nuclei_template"):
+            if f.get(_rk):
+                rule = _norm_text(f.get(_rk))
+                break
+        key = "|".join((
+            _norm_text(f.get("type")),
+            _norm_text(f.get("method")).lower() or "get",
+            _norm_param(f.get("parameter")),
+            _norm_text(f.get("description")),
+            rule,
+        ))
+        clusters.setdefault(key, []).append(f)
+
+    folded_groups: List[Dict[str, Any]] = []
+    rep_for_key: Dict[str, Dict[str, Any]] = {}
+    for key, items in clusters.items():
+        if len(items) < max(2, min_variants):
+            continue
+        # 代表选择：与 R11 一致 —— verified 优先，其次 (severity, verdict, confidence)，
+        # 同强度先到者保留（不重排输入顺序）。
+        def _rep_key(i: Dict[str, Any]) -> Tuple[int, int, int, float]:
+            verified = 1 if i.get("verified") else 0
+            sev, ver, conf = _strength(i)
+            return (verified, sev, ver, conf)
+        rep = items[0]
+        best = _rep_key(rep)
+        for i in items[1:]:
+            k = _rep_key(i)
+            if k > best:
+                best = k
+                rep = i
+        rep_for_key[key] = rep
+        total = 0
+        endpoints: List[str] = []
+        seen_eps = set()
+        for i in items:
+            c = i.get("folded_count")
+            total += int(c) if isinstance(c, int) and c > 0 else 1
+            eps_i = i.get("folded_endpoints") if isinstance(i.get("folded_endpoints"), list) else None
+            if not eps_i:
+                # 兼容 R11 路径折叠代表：variant_paths 是裸路径清单，用其 url 的
+                # scheme://netloc 重建完整端点 URL（嵌套折叠端点清单不丢端点）。
+                vp = i.get("variant_paths") if isinstance(i.get("variant_paths"), list) else None
+                if vp:
+                    try:
+                        _pu = urlparse(str(i.get("url") or ""))
+                    except Exception:  # noqa: BLE001
+                        _pu = None
+                    if _pu is not None and _pu.scheme:
+                        eps_i = [_pu.scheme + "://" + _pu.netloc + p for p in vp]
+            for u in (eps_i or [str(i.get("url") or "")]):
+                if u and u not in seen_eps:
+                    seen_eps.add(u)
+                    endpoints.append(u)
+        rep["folded_count"] = total
+        rep["folded_endpoints"] = endpoints
+        folded_groups.append({
+            "location": str(rep.get("url") or ""),
+            "type": _norm_text(rep.get("type")),
+            "count": total,
+            "folded_endpoints": endpoints,
+            "fold_reason": "signature_variant_cluster",
+            "candidates": [
+                {"id": i.get("finding_id") or i.get("url"), "url": i.get("url"),
+                 "method": i.get("method"), "parameter": i.get("parameter"),
+                 "type": i.get("type"), "severity": i.get("severity"),
+                 "verdict": i.get("verdict"), "verified": i.get("verified"),
+                 "evidence": str(i.get("evidence") or i.get("description") or "")[:200]}
+                for i in items
+            ],
+        })
+    if not folded_groups:
+        return kept, []
+    # 保留代表（最强一条，挂 folded_count/folded_endpoints），剔除其余端点条目
+    drop_ids = set()
+    for key, items in clusters.items():
+        rep = rep_for_key.get(key)
+        if rep is None:
+            continue
+        for i in items:
+            if i is not rep:
+                drop_ids.add(id(i))
+    out = [f for f in kept if id(f) not in drop_ids]
+    return out, folded_groups
 
 
 def _fold_path_variants(
@@ -305,4 +435,5 @@ def _fold_path_variants(
 
 
 __all__ = ["findings_fingerprint", "deterministic_dedupe", "merge_llm_verdict",
-           "_fold_threshold", "_fold_path_variants"]
+           "_fold_threshold", "_fold_path_variants",
+           "_signature_fold_threshold", "_fold_signature_groups"]
