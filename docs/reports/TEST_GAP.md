@@ -12,8 +12,8 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**649** 个
-- 测试函数：**8930** 个
+- 测试文件：**652** 个
+- 测试函数：**8959** 个
 - 引擎总数：**104** ｜ 有测试提及（AST 口径）：**104** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 - 深度缺口（严格口径）：**17** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
@@ -71,9 +71,9 @@
 | test_phishing_domain.py | 50 |
 | test_engine_adversarial.py | 49 |
 | test_false_positive_amplifier_guards.py | 49 |
+| test_engine_plan.py | 48 |
 | test_authz_doc.py | 45 |
 | test_sp16_bandit.py | 45 |
-| test_engine_plan.py | 44 |
 | test_optimization_c1_c2_c3.py | 42 |
 | test_timeout_censored_stats.py | 41 |
 | test_chain_proof.py | 40 |
@@ -222,6 +222,7 @@
 | test_xss_reflection_strict.py | 17 |
 | test_ai_plan_and_dom.py | 16 |
 | test_attack_graph.py | 16 |
+| test_auth_session_pool.py | 16 |
 | test_business_invariants.py | 16 |
 | test_coverage_gap_disclosure_guard.py | 16 |
 | test_generated_reports_guard.py | 16 |
@@ -266,7 +267,6 @@
 | test_sandbox_runner.py | 14 |
 | test_ssrf_oracle_honesty.py | 14 |
 | test_tool_governance.py | 14 |
-| test_auth_session_pool.py | 13 |
 | test_batch_proc.py | 13 |
 | test_cache_deception_guard.py | 13 |
 | test_chain_info_echo_signal.py | 13 |
@@ -393,6 +393,8 @@
 | test_defect_b_dedup_key_guard.py | 9 |
 | test_dependency_manifest_endpoints.py | 9 |
 | test_distributed_coordinator.py | 9 |
+| test_el_deadline_determinism.py | 9 |
+| test_engine_deadline_determinism_g.py | 9 |
 | test_engine_priority_registration.py | 9 |
 | test_filename_safety.py | 9 |
 | test_fixture_gated_classification.py | 9 |
@@ -474,6 +476,7 @@
 | test_container_engine_exposure.py | 7 |
 | test_crawler_retry_guard.py | 7 |
 | test_encoding_guard.py | 7 |
+| test_engine_deadline_determinism_i.py | 7 |
 | test_evidence_ref.py | 7 |
 | test_experiment_loop_guards.py | 7 |
 | test_fast_profile_coverage.py | 7 |
@@ -519,7 +522,6 @@
 | test_deadfix_p23.py | 6 |
 | test_dom_xss_static_signal.py | 6 |
 | test_e32_diff_cli.py | 6 |
-| test_el_deadline_determinism.py | 6 |
 | test_endpoint_param_chain.py | 6 |
 | test_eval_infra_p210.py | 6 |
 | test_evidence_source_contract.py | 6 |
@@ -659,6 +661,7 @@
 | test_deser_cookie_probe.py | 3 |
 | test_endpoint_param_chain_real_taskgen.py | 3 |
 | test_engine_count_snapshot_guard.py | 3 |
+| test_engine_deadline_determinism_h.py | 3 |
 | test_experiment_loop_real_data.py | 3 |
 | test_graphql_endpoint_audit.py | 3 |
 | test_info_leak_rootpage.py | 3 |

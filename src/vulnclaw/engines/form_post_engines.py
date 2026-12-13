@@ -277,7 +277,7 @@ class FormPostEngine(BaseEngine):
 
         # 2026-12-13 (R14-G FormPost deadline determinism): per-call cap read
         # (template parity with EL/LDAP check()).
-        _attempt_cap = max(0, int(getattr(settings, "el_max_payload_attempts", 0) or 0))
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
         _budget_criterion = (
             f"attempt_cap[{_attempt_cap}]"
             if _attempt_cap > 0 else "deadline_quantized_100ms"
