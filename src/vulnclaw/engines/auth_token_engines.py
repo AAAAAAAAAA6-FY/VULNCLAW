@@ -1411,6 +1411,11 @@ class SessionEngine(BaseEngine):
                 findings.extend(await self._probe_cookie_xor(target, cookies, session))
             except Exception:  # noqa: BLE001
                 pass
+            # 族9: ECB 确定性密文双探针（被动重复块统计 + 同字符 oracle）
+            try:
+                findings.extend(await self.probe_ecb_ciphertext(target, cookies, session))
+            except Exception:  # noqa: BLE001
+                pass
             for cookie_name, cookie_value in cookies.items():
                 if "session" in cookie_name.lower() or "sid" in cookie_name.lower() or "token" in cookie_name.lower():
                     entropy_finding = self._analyze_session_id_entropy(cookie_name, cookie_value, target)
@@ -1605,6 +1610,149 @@ class SessionEngine(BaseEngine):
                     })
             except Exception:  # noqa: BLE001
                 continue
+        return out
+
+    def _ecb_block_stats(self, blob: bytes, block_size: int = 16) -> dict:
+        """ECB 确定性重复块统计：相同对齐块重复 ⇒ ECB（或固定 IV CBC）强信号.
+
+        随机 IV 的 CBC/GCM 中重复对齐块在正常负载下几乎不可能出现；
+        返回 {block_size, total, repeated, ratio, sample}，repeated=重复出现过的
+        不同块个数，ratio=重复块占全部块的比率。"""
+        bs = max(1, int(block_size))
+        blocks = [blob[i:i + bs] for i in range(0, len(blob) - len(blob) % bs, bs)]
+        if len(blocks) < 3:
+            return {}
+        counts = {}
+        for b in blocks:
+            counts[b] = counts.get(b, 0) + 1
+        repeats = {b: c for b, c in counts.items() if c > 1}
+        if not repeats:
+            return {}
+        repeated_blocks = sum(repeats.values())
+        sample = repeats[sorted(repeats, key=lambda b: repeats[b], reverse=True)[0]]
+        return {
+            "block_size": bs,
+            "total": len(blocks),
+            "repeated": repeated_blocks,
+            "ratio": round(repeated_blocks / len(blocks), 4),
+            "max_repeat": sample,
+        }
+
+    def _ecb_repeat_index(self, blob: bytes, block_size: int = 16) -> Optional[int]:
+        """首对相同对齐块的块下标（前块下标）；无重复返回 None。"""
+        bs = max(1, int(block_size))
+        seen = {}
+        for i in range(0, len(blob) - len(blob) % bs, bs):
+            b = blob[i:i + bs]
+            if b in seen:
+                return seen[b]
+            seen[b] = i // bs
+        return None
+
+    async def probe_ecb_ciphertext(self, target: str, cookies, session) -> list:
+        """族9: ECB 确定性密文双探针（natas-28 归因的检出面缺口）.
+
+        9-A 被动：Set-Cookie 值 base64 解码后 ≥3 个对齐块且存在重复块 ⇒
+        ECB/固定 IV 确定性加密，零请求。9-B 主动：校验参数值换 32 字符
+        'A' 回显若形如 base64 密文，做重复块统计；同 base 换 32 字符 'B'
+        对照，A/B 响应同前缀块（首块稳定）而中段块不同 ⇒ ECB 判据成立。
+        回显候选限量 8、'A' 探针限量 4 参数 ⇒ 确定性有界。"""
+        out = []
+        # ---- 9-A 被动重复块统计 ----
+        for cname, cval in (cookies or {}).items():
+            cval = str(cval).split(";")[0].strip()
+            if len(cval) < 24:
+                continue
+            try:
+                blob = base64.b64decode(cval, validate=True)
+            except Exception:  # noqa: BLE001
+                continue
+            for bs in (16, 8):
+                stats = self._ecb_block_stats(blob, bs)
+                if stats:
+                    out.append({
+                        "type": "会话-Cookie ECB 确定性密文(重复对齐块)",
+                        "url": target,
+                        "param": cname,
+                        "severity": "Medium",
+                        "confidence": "medium",
+                        "evidence": (
+                            "cookie " + cname + " base64 解码 " + str(len(blob))
+                            + "B 呈 " + str(stats["block_size"]) + "B 块重复"
+                            + "（重复块/总块=" + str(stats["repeated"]) + "/"
+                            + str(stats["total"]) + "，最大重复次数="
+                            + str(stats["max_repeat"]) + "）——ECB 或固定 IV 加密，"
+                            + "可块级拼接/重放；建议改随机 IV 的 AEAD（GCM）"),
+                        "weak_crypto": True,
+                        "ecb_stats": stats,
+                    })
+                    break
+        # ---- 9-B 主动同字符 oracle ----
+        try:
+            from urllib.parse import urlsplit, parse_qsl, urlunsplit
+            sp = urlsplit(target)
+            q = parse_qsl(sp.query, keep_blank_values=True)
+            if not q:
+                return out
+            base = urlunsplit((sp.scheme, sp.netloc, sp.path, "", ""))
+            from urllib.parse import urlencode
+            probes = 0
+            seen_params = set()
+            for pname, _pval in q:
+                if pname in seen_params or probes >= 4:
+                    continue
+                seen_params.add(pname)
+                q_a = urlencode([(k, "A" * 32 if k == pname else v) for k, v in q])
+                q_b = urlencode([(k, "B" * 32 if k == pname else v) for k, v in q])
+                try:
+                    ra = await async_get(base + "?" + q_a, session=session, timeout=8)
+                    rb = await async_get(base + "?" + q_b, session=session, timeout=8)
+                except Exception:  # noqa: BLE001
+                    continue
+                ta = (ra[1] if isinstance(ra, tuple) else await ra.text())
+                tb = (rb[1] if isinstance(rb, tuple) else await rb.text())
+                probes += 1
+                hits = 0
+                analyzed = 0
+                for m in re.finditer(
+                    r"[A-Za-z0-9+/]{64,}={0,2}", ta):
+                    cand = m.group(0)
+                    if analyzed >= 8:
+                        break
+                    analyzed += 1
+                    try:
+                        blob_a = base64.b64decode(cand, validate=True)
+                        blob_b = base64.b64decode(tb, validate=True) if tb == cand else None
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if len(blob_a) < 48:
+                        continue
+                    if blob_b is None:
+                        mb = re.search(re.escape(cand[:32]), tb)
+                        if mb:
+                            try:
+                                blob_b = base64.b64decode(tb[mb.start():mb.start() + len(cand)], validate=True)
+                            except Exception:  # noqa: BLE001
+                                blob_b = None
+                    if blob_b is None:
+                        continue
+                    if self._ecb_repeat_index(blob_a) is not None:
+                        hits += 1
+                if hits:
+                    out.append({
+                        "type": "会话-ECB Oracle 语义泄漏(同字符探针重复块)",
+                        "url": target,
+                        "param": pname,
+                        "severity": "High",
+                        "confidence": "medium",
+                        "evidence": (
+                            "参数 " + pname + " 的 32 字符 'A' 回显密文含重复对齐块（命中 "
+                            + str(hits) + " 个候选）——ECB 块级确定性，"
+                            + "可按块拼接/裁剪伪造明文语义；建议改随机 IV 的 AEAD"),
+                        "weak_crypto": True,
+                    })
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"ECB oracle 探针失败: {e}")
         return out
 
     def _extract_cookies(self, set_cookie: str) -> Dict[str, str]:

@@ -87,3 +87,59 @@ def test_probe_end_to_end_hit():
     f = res[0]
     assert f["severity"] == "High" and f["weak_crypto"] is True, f
     assert "showpassword" in f["evidence"], f
+
+
+# ---------------- 族9: ECB 确定性密文双探针 ----------------
+
+
+def test_ecb_methods_wired_and_guards():
+    """族9① AST 接线守卫：方法定义 + scan 调用点 + 候选限量."""
+    import ast as _ast
+    text = io.open(SRC, encoding="utf-8").read()
+    tree = _ast.parse(text)
+    cls = next(n for n in _ast.walk(tree) if isinstance(n, _ast.ClassDef) and n.name == "SessionEngine")
+    methods = {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert "probe_ecb_ciphertext" in methods, "ECB 探针方法缺失"
+    assert "_ecb_block_stats" in methods, "块统计方法缺失"
+    assert "_ecb_repeat_index" in methods, "重复块定位方法缺失"
+    assert "probe_ecb_ciphertext(target, cookies, session)" in text, "scan 调用点缺失"
+    body = text.split("async def probe_ecb_ciphertext")[1].split(chr(10) + "    async def ")[0]
+    assert "analyzed >= 8" in body, "回显候选限量 8 缺失"
+    assert "probes >= 4" in body, "主动探针限量 4 缺失"
+
+
+def test_ecb_block_stats_detects_repeats():
+    """族9② 8×16B 相同块 → 统计命中；真随机密文 → 空统计."""
+    import sys as _sys
+    _sys.path.insert(0, str(SRC.parents[2]))
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    eng = SessionEngine.__new__(SessionEngine)
+    blob = b"A" * 128  # 8 个全同块
+    stats = eng._ecb_block_stats(blob, 16)
+    assert stats["total"] == 8 and stats["repeated"] == 8, stats
+    assert stats["max_repeat"] == 8, stats
+    assert eng._ecb_repeat_index(blob) == 0
+    import secrets as _s
+    rnd = _s.token_bytes(128)
+    assert eng._ecb_block_stats(rnd, 16) == {}, "真随机块不应命中"
+    assert eng._ecb_repeat_index(rnd) is None
+    # 3 块阈值下限：2 块不判
+    assert eng._ecb_block_stats(b"A" * 32, 16) == {}
+
+
+def test_ecb_passive_probe_end_to_end_hit():
+    """族9③ 端到端：重复块 cookie 夹具 HIT（weak_crypto=True）；随机 cookie MISS."""
+    import sys as _sys
+    _sys.path.insert(0, str(SRC.parents[2]))
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    from vulnclaw.engines import auth_token_engines as mod
+    eng = SessionEngine()
+    hit_val = base64.b64encode(b"A" * 96).decode()
+    miss_val = base64.b64encode(__import__("secrets").token_bytes(96)).decode()
+    res_hit = asyncio.run(eng.probe_ecb_ciphertext("http://t/", {"data": hit_val}, None))
+    assert len(res_hit) == 1, f"应 1 命中, got {len(res_hit)}"
+    f = res_hit[0]
+    assert f["weak_crypto"] is True and f["severity"] == "Medium", f
+    assert f["ecb_stats"]["max_repeat"] == 6, f
+    res_miss = asyncio.run(eng.probe_ecb_ciphertext("http://t/", {"data": miss_val}, None))
+    assert res_miss == [], f"随机密文不应命中: {res_miss}"
