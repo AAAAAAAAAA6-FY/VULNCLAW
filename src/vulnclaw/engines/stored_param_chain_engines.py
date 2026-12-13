@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.emitter import emit
 from vulnclaw.core.logger import logger
+from vulnclaw.core.settings import settings
 from vulnclaw.engines.base import BaseEngine
 
 
@@ -68,8 +69,30 @@ class StoredParamChainEngine(BaseEngine):
                     seen.add(path)
                     break
         logger.info("[StoredParamChain] write candidates: %d", len(write_cands))
-        for path, pn in write_cands:
-            if deadline is not None and _time.monotonic() >= float(deadline):
+        # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check): deterministic attempt cap
+        # (settings.el_max_payload_attempts, shared with EL) decides how many
+        # write candidates are probed per pass; the wall-clock deadline stays
+        # only as a fallback and is quantized to 100ms buckets. The criterion
+        # actually used is recorded via the stored_param_budget_criterion field.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _sp_idx, (path, pn) in enumerate(write_cands):
+            if _attempt_cap > 0 and _sp_idx >= _attempt_cap:
+                logger.debug(
+                    "StoredParamChain budget exhausted deterministically: %d/%d candidates attempted"
+                    % (_sp_idx, _attempt_cap)
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and _time.monotonic() >= _deadline_quant):
+                logger.debug("StoredParamChain wall-clock budget exhausted (100ms-quantized)")
                 break
             marker = self._marker + secrets.token_hex(4)
             payload = "<b>" + marker + "</b>"
@@ -93,6 +116,7 @@ class StoredParamChainEngine(BaseEngine):
                     findings.extend(_emit_finding(self.name, {
                         "url": base + path,
                         "parameter": pn,
+                        "stored_param_budget_criterion": _budget_criterion,
                         "type": "StoredXSS(GET-param chain)",
                         "severity": "High",
                         "engine_confidence": "high",
@@ -105,8 +129,16 @@ class StoredParamChainEngine(BaseEngine):
                     logger.info("stored_param_chain hit: %s (param=%s)", path, pn)
                     break
         # -- SQL 二次注入通道（存储值进后端 SQL 拼接）: 写 marker+单引号, 读回看 500/SQL 签名 --
-        for path, pn in write_cands:
-            if deadline is not None and _time.monotonic() >= float(deadline):
+        for _sp_sql_idx, (path, pn) in enumerate(write_cands):
+            if _attempt_cap > 0 and _sp_sql_idx >= _attempt_cap:
+                logger.debug(
+                    "StoredParamChain(SQL) budget exhausted deterministically: %d/%d candidates attempted"
+                    % (_sp_sql_idx, _attempt_cap)
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and _time.monotonic() >= _deadline_quant):
+                logger.debug("StoredParamChain(SQL) wall-clock budget exhausted (100ms-quantized)")
                 break
             marker_sql = self._marker + secrets.token_hex(4)
             payload_sql = marker_sql + chr(39)  # marker + single quote
@@ -132,6 +164,7 @@ class StoredParamChainEngine(BaseEngine):
                     findings.extend(_emit_finding(self.name, {
                         "url": base + path,
                         "parameter": pn,
+                        "stored_param_budget_criterion": _budget_criterion,
                         "type": "SQL二次注入(存储型)",
                         "severity": "High",
                         "engine_confidence": "high",

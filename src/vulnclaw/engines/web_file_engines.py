@@ -458,9 +458,27 @@ class LFIEngine(BaseEngine):
         _waf_tracker = WafBlockTracker(family_bail=_WAF_BLOCK_BAIL)
         _payload_families = [classify_payload_family(_p) for _p, _ in payloads]
 
+        # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check): deterministic attempt cap
+        # (settings.el_max_payload_attempts, shared with EL) decides how many
+        # payloads run; the wall-clock deadline stays only as a fallback and is
+        # quantized to 100ms buckets. The criterion actually used is recorded
+        # via the lfi_budget_criterion field on findings from this loop.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
         for _idx, (payload, desc) in enumerate(payloads):
-            if _deadline is not None and time.monotonic() >= float(_deadline):
-                self.log_debug(f"预算耗尽（{param}），提前收口并返回已确认结果")
+            if _attempt_cap > 0 and _idx >= _attempt_cap:
+                self.log_debug(f"确定性预算耗尽 attempt_cap[{_attempt_cap}]（{param}），提前收口")
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(f"预算耗尽（100ms-quantized wall-clock，{param}），提前收口并返回已确认结果")
                 break
             _fam = _payload_families[_idx]
             if _waf_tracker.exhausted(_fam):
@@ -540,6 +558,7 @@ class LFIEngine(BaseEngine):
                         'diff_ratio': 0.5,
                         'file_read': True,
                         'lfi_verified': verified,
+                        'lfi_budget_criterion': _budget_criterion,
                     }
                     return self._apply_tool_backing_lfi(
                         _hit_finding, url, param,

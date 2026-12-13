@@ -803,10 +803,31 @@ class CRLFEngine(BaseEngine):
 
         from urllib.parse import unquote as _unquote_payload
 
-        for payload, desc in payloads:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-            _deadline = kwargs.get('deadline')
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check): deterministic attempt cap
+        # (settings.el_max_payload_attempts, shared with EL) decides how many
+        # payloads run; the wall-clock deadline stays only as a fallback and is
+        # quantized to 100ms buckets. The criterion actually used is recorded
+        # via the crlf_budget_criterion field on findings from this loop.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline = kwargs.get('deadline')
+        _deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _crlf_idx, (payload, desc) in enumerate(payloads):
+            if _attempt_cap > 0 and _crlf_idx >= _attempt_cap:
+                self.log_debug(
+                    f"CRLF budget exhausted deterministically ({param}): "
+                    f"{_crlf_idx}/{_attempt_cap} payloads attempted"
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(f"CRLF wall-clock budget exhausted (100ms-quantized, {param})")
                 break
             if compliant:
                 await asyncio.sleep(0.3)
@@ -862,6 +883,7 @@ class CRLFEngine(BaseEngine):
                         'confidence': 'high',
                         'confirmed': True,
                         'is_candidate': True,
+                        'crlf_budget_criterion': _budget_criterion,
                         'evidence': self._extract_crlf_evidence(headers, text),
                         'injected_headers': header_hit,
                         'recommendation': '禁止用户输入中的 CRLF 字符；对写入响应头的参数做严格校验/编码'

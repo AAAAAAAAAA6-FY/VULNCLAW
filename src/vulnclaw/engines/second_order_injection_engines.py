@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.emitter import emit
 from vulnclaw.core.logger import logger
+from vulnclaw.core.settings import settings
 from vulnclaw.engines.base import BaseEngine
 
 
@@ -66,8 +67,30 @@ class SecondOrderInjectionEngine(BaseEngine):
                     break
         logger.info("[SecondOrder] write candidates: %d", len(write_cands))
 
-        for path, pn in write_cands:
-            if deadline is not None and _time.monotonic() >= float(deadline):
+        # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check): deterministic attempt cap
+        # (settings.el_max_payload_attempts, shared with EL) decides how many
+        # write candidates are probed; the wall-clock deadline stays only as a
+        # fallback and is quantized to 100ms buckets. The criterion actually
+        # used is recorded via the second_order_budget_criterion field.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _so_idx, (path, pn) in enumerate(write_cands):
+            if _attempt_cap > 0 and _so_idx >= _attempt_cap:
+                logger.debug(
+                    "SecondOrder budget exhausted deterministically: %d/%d candidates attempted"
+                    % (_so_idx, _attempt_cap)
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and _time.monotonic() >= _deadline_quant):
+                logger.debug("SecondOrder wall-clock budget exhausted (100ms-quantized)")
                 break
             marker = "som" + secrets.token_hex(5)
             write_clean = base + path + "?" + pn + "=" + marker
@@ -94,6 +117,7 @@ class SecondOrderInjectionEngine(BaseEngine):
                     findings.extend(_emit_finding(self.name, {
                         "url": base + path,
                         "parameter": pn,
+                        "second_order_budget_criterion": _budget_criterion,
                         "type": "Second-order injection (stored quote breaks readback query)",
                         "severity": "High",
                         "engine_confidence": "high",

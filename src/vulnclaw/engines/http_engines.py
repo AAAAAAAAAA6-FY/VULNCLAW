@@ -677,10 +677,31 @@ class OpenRedirectEngine(BaseEngine):
         payloads = self.reorder_payloads_by_param(param)
         if is_static:
             payloads = payloads[:10]
-        for payload, desc in payloads:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-            _deadline = kwargs.get('deadline')
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check): deterministic attempt cap
+        # (settings.el_max_payload_attempts, shared with EL) decides how many
+        # payloads run; the wall-clock deadline stays only as a fallback and is
+        # quantized to 100ms buckets. The criterion actually used is recorded
+        # via the open_redirect_budget_criterion field on findings from this loop.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline = kwargs.get('deadline')
+        _deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _or_idx, (payload, desc) in enumerate(payloads):
+            if _attempt_cap > 0 and _or_idx >= _attempt_cap:
+                self.log_debug(
+                    f"开放重定向 budget exhausted deterministically ({param}): "
+                    f"{_or_idx}/{_attempt_cap} payloads attempted"
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(f"开放重定向 wall-clock budget exhausted (100ms-quantized, {param})")
                 break
             if compliant:
                 await asyncio.sleep(0.3)
@@ -699,18 +720,19 @@ class OpenRedirectEngine(BaseEngine):
                 if location:
                     if self._is_malicious_redirect(location, payload):
                         _hit = {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'302 Location 差分：载荷 {param}={payload} 时 302 Location 指向站外 {location}（对照站内跳转非 302）；Location 头包含恶意地址: {location}', 'matched_param': param, 'diff_text': f'302 Location 差分：载荷 next 指向站外 {location}（对照站内跳转 200 非 302）', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
+                        _hit['open_redirect_budget_criterion'] = _budget_criterion
                         return self._apply_tool_backing_redirect(_hit, target=str(kwargs.get('target') or url))
                 meta_url = self._extract_meta_redirect(text)
                 if meta_url and self._is_malicious_redirect(meta_url, payload):
-                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-Meta({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'Meta 重定向指向恶意地址: {meta_url}', 'meta_url': meta_url, 'recommendation': '校验重定向地址白名单'}
+                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-Meta({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'Meta 重定向指向恶意地址: {meta_url}', 'meta_url': meta_url, 'open_redirect_budget_criterion': _budget_criterion, 'recommendation': '校验重定向地址白名单'}
                 js_url = self._extract_js_redirect(text)
                 if js_url and self._is_malicious_redirect(js_url, payload):
-                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-JS({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'JavaScript 重定向指向恶意地址: {js_url}', 'js_url': js_url, 'recommendation': '校验重定向地址白名单'}
+                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-JS({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'JavaScript 重定向指向恶意地址: {js_url}', 'js_url': js_url, 'open_redirect_budget_criterion': _budget_criterion, 'recommendation': '校验重定向地址白名单'}
                 _body_loc = self._extract_json_body_location(text)
                 if _body_loc and self._is_malicious_redirect(_body_loc, payload):
-                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-JSON回显({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'响应 body 中的跳转地址由输入决定（JSON location 字段回显恶意地址）: {_body_loc}', 'status_code': status, 'location': _body_loc, 'recommendation': '校验重定向地址白名单'}
+                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-JSON回显({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'响应 body 中的跳转地址由输入决定（JSON location 字段回显恶意地址）: {_body_loc}', 'status_code': status, 'location': _body_loc, 'open_redirect_budget_criterion': _budget_criterion, 'recommendation': '校验重定向地址白名单'}
                 if status in self.REDIRECT_STATUS_CODES:
-                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-疑似({desc})', 'severity': 'Low', 'engine_confidence': '中', 'evidence': f'响应状态码 {status}，但 Location 头为空', 'status_code': status, 'recommendation': '手动验证是否存在重定向'}
+                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-疑似({desc})', 'severity': 'Low', 'engine_confidence': '中', 'evidence': f'响应状态码 {status}，但 Location 头为空', 'status_code': status, 'open_redirect_budget_criterion': _budget_criterion, 'recommendation': '手动验证是否存在重定向'}
             except Exception as e:
                 self.log_debug(f'开放重定向检测异常 {param}: {e}')
         return None
@@ -859,9 +881,27 @@ class OpenRedirectEngine(BaseEngine):
 
     async def _quick_redirect_test(self, url: str, param: str, session, deadline=None) -> Optional[Dict]:
         """单 (端点,参数) 快速探测：发少量高信噪比 payload，命中即返回。"""
-        for payload in self.GLOBAL_REDIRECT_PROBES:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-            if deadline is not None and time.monotonic() >= float(deadline):
+        # 2026-12-13 (R14-Batch I deadline determinism): deterministic attempt cap
+        # (settings.el_max_payload_attempts) as primary criterion; wall-clock
+        # deadline kept as quantized-100ms fallback only.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _qor_idx, payload in enumerate(self.GLOBAL_REDIRECT_PROBES):
+            if _attempt_cap > 0 and _qor_idx >= _attempt_cap:
+                self.log_debug(
+                    f"开放重定向全局探测 budget exhausted deterministically ({param}): "
+                    f"{_qor_idx}/{_attempt_cap} probes attempted"
+                )
+                return None
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(f"开放重定向全局探测 wall-clock budget exhausted (100ms-quantized, {param})")
                 return None
             attack_url = self._build_redirect_url(url, param, payload, '')
             try:
@@ -872,7 +912,9 @@ class OpenRedirectEngine(BaseEngine):
                     status, headers = (resp.status, resp.headers)
                 location = headers.get('Location', '')
                 if location and self._is_malicious_redirect(location, payload):
-                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向(全局-{payload})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'302 Location 差分：载荷 {param}={payload} 时 302 Location 指向站外 {location}（对照站内跳转非 302）；Location 头包含恶意地址: {location}', 'matched_param': param, 'diff_text': f'302 Location 差分：载荷 {param} 指向站外 {location}（对照站内跳转 200 非 302）', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
+                    _hit = {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向(全局-{payload})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'302 Location 差分：载荷 {param}={payload} 时 302 Location 指向站外 {location}（对照站内跳转非 302）；Location 头包含恶意地址: {location}', 'matched_param': param, 'diff_text': f'302 Location 差分：载荷 {param} 指向站外 {location}（对照站内跳转 200 非 302）', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
+                    _hit['open_redirect_budget_criterion'] = _budget_criterion
+                    return _hit
             except Exception:
                 continue
         return None

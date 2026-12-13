@@ -274,8 +274,18 @@ class FileUploadEngine(BaseEngine):
 
     @staticmethod
     def _expired(deadline: float) -> bool:
-        """本轮预算是否已耗尽（发请求前检查，fail-closed 收手）。"""
-        return time.monotonic() >= deadline
+        """本轮预算是否已耗尽（发请求前检查，fail-closed 收手）。
+
+        2026-12-13 (R14-Batch I deadline determinism): the wall-clock fallback
+        is quantized to 100ms buckets so identical inputs yield identical
+        cutoff points; the primary deterministic criterion (attempt caps at
+        the endpoints / test-file loops) is enforced via
+        settings.el_max_payload_attempts and recorded on findings through the
+        file_upload_budget_criterion field.
+        """
+        if deadline is None:
+            return False
+        return time.monotonic() >= (float(deadline) // 0.1 + 1.0) * 0.1
 
     def _pool_upload_candidates(self, endpoints) -> List[str]:
         """从调用方给的端点池里按 URL 关键字预筛上传类端点。
@@ -980,6 +990,16 @@ class FileUploadEngine(BaseEngine):
         """
         findings = []
         deadline = time.monotonic() + self._budget_seconds()
+        # 2026-12-13 (R14-Batch I deadline determinism): deterministic attempt
+        # caps (settings.el_max_payload_attempts, shared with EL) bound the
+        # endpoints and the test files per endpoint; the wall-clock deadline
+        # stays as a 100ms-quantized fallback via _expired. The active
+        # criterion is recorded on findings via file_upload_budget_criterion.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _upload_budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
 
         endpoints = await self.discover_endpoints(
             target, session,
@@ -1000,9 +1020,12 @@ class FileUploadEngine(BaseEngine):
 
         logger.info(f"📎 发现 {len(endpoints)} 个文件上传端点")
 
-        for endpoint in endpoints:
+        for _ep_idx, endpoint in enumerate(endpoints):
+            if _attempt_cap > 0 and _ep_idx >= _attempt_cap:
+                logger.info("📁 文件上传端点达到确定性上限 attempt_cap[%d]，停止后续端点" % _attempt_cap)
+                break
             if self._expired(deadline):
-                logger.info("⏱️ 文件上传：任务时间预算耗尽，停止后续端点")
+                logger.info("⏱️ 文件上传：任务时间预算耗尽(100ms-quantized)，停止后续端点")
                 break
             logger.info(f"📤 测试文件上传端点: {endpoint}")
 
@@ -1012,12 +1035,16 @@ class FileUploadEngine(BaseEngine):
             # 表单实测的 file 输入名优先（natas12: uploadedfile）
             if getattr(self, "_last_file_param", ""):
                 param_name = self._last_file_param
-            for test_file in self.TEST_FILES[:15]:
+            for _tf_idx, test_file in enumerate(self.TEST_FILES[:15]):
+                if _attempt_cap > 0 and _tf_idx >= _attempt_cap:
+                    logger.debug("📁 单端点测试文件达到确定性上限 attempt_cap[%d]" % _attempt_cap)
+                    break
                 if self._expired(deadline):
                     break
                 result = await self.test_upload(endpoint, param_name, test_file, session,
                                                 form_fields=form_fields)
                 if result:
+                    result['file_upload_budget_criterion'] = _upload_budget_criterion
                     findings.append(result)
                     if result.get('severity') == 'High':
                         break

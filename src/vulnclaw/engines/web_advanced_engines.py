@@ -85,10 +85,36 @@ class XPathInjectionEngine(BaseEngine):
         normal_text = self.get_normal_text(normal_resp) or ""
         normal_status = self.get_normal_status(normal_resp)
 
-        for payload, desc in payloads:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-            _deadline = kwargs.get('deadline')
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check). Legacy criterion was bare wall-clock
+        # (time.monotonic() >= deadline); its cutoff drifted across rounds with
+        # bundle semaphore wait and QPS throttling. New criterion: a deterministic
+        # attempt cap (settings.el_max_payload_attempts, shared with EL) decides
+        # how many payloads run; the wall-clock deadline stays only as a fallback
+        # and is quantized to 100ms buckets so identical inputs yield identical
+        # cutoff points. The criterion actually used is recorded in the finding's
+        # xpath_budget_criterion field.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline = kwargs.get('deadline')
+        _deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _payload_idx, (payload, desc) in enumerate(payloads):
+            if _attempt_cap > 0 and _payload_idx >= _attempt_cap:
+                self.log_debug(
+                    f"XPath budget exhausted deterministically ({param}): "
+                    f"{_payload_idx}/{_attempt_cap} payloads attempted"
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(
+                    f"XPath wall-clock budget exhausted (100ms-quantized, {param})"
+                )
                 break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -117,6 +143,7 @@ class XPathInjectionEngine(BaseEngine):
                         'evidence': f'攻击响应出现 XPath 引擎错误特征: {sig}（基线响应无此特征）',
                         'status_code': status,
                         'recommendation': '使用参数化 XPath 查询（XMLQuery/占位符），过滤引号与路径表达式字符',
+                        'xpath_budget_criterion': _budget_criterion,
                     }
                     return enrich_finding(finding)
 
@@ -233,10 +260,36 @@ class SSIInjectionEngine(BaseEngine):
             self.log_debug(f"SSI Token 验证异常: {e}")
 
         payloads = self.reorder_payloads_by_param(param, max_count=7)
-        for payload, desc in payloads:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-            _deadline = kwargs.get('deadline')
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+        # budget (ELInjectionEngine.check). Legacy criterion was bare wall-clock
+        # (time.monotonic() >= deadline); its cutoff drifted across rounds with
+        # bundle semaphore wait and QPS throttling. New criterion: a deterministic
+        # attempt cap (settings.el_max_payload_attempts, shared with EL) decides
+        # how many payloads run; the wall-clock deadline stays only as a fallback
+        # and is quantized to 100ms buckets so identical inputs yield identical
+        # cutoff points. The criterion actually used is recorded in the finding's
+        # ssi_budget_criterion field.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline = kwargs.get('deadline')
+        _deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _payload_idx, (payload, desc) in enumerate(payloads):
+            if _attempt_cap > 0 and _payload_idx >= _attempt_cap:
+                self.log_debug(
+                    f"SSI budget exhausted deterministically ({param}): "
+                    f"{_payload_idx}/{_attempt_cap} payloads attempted"
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(
+                    f"SSI wall-clock budget exhausted (100ms-quantized, {param})"
+                )
                 break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -259,6 +312,7 @@ class SSIInjectionEngine(BaseEngine):
                     'evidence': '攻击响应出现 Unix passwd 文件特征(root:x:0:0:)，基线响应无此特征',
                     'status_code': status,
                     'recommendation': '禁用 SSI 解析或严格过滤 SSI 指令语法',
+                    'ssi_budget_criterion': _budget_criterion,
                 }
                 return enrich_finding(finding)
 
@@ -270,6 +324,7 @@ class SSIInjectionEngine(BaseEngine):
                     'evidence': '响应出现 SSI DATE_LOCAL 格式回显，且基线响应无此特征',
                     'status_code': status,
                     'recommendation': '禁止将用户输入拼接进 SSI 模板',
+                    'ssi_budget_criterion': _budget_criterion,
                 }
                 return enrich_finding(finding)
 
@@ -281,6 +336,7 @@ class SSIInjectionEngine(BaseEngine):
                     'evidence': '响应出现 SSI 解析错误特征 "[an error occurred while processing this directive]"',
                     'status_code': status,
                     'recommendation': '禁用 SSI 解析或过滤 SSI 指令',
+                    'ssi_budget_criterion': _budget_criterion,
                 }
                 return enrich_finding(finding)
         return None
@@ -343,10 +399,31 @@ class PrototypePollutionEngine(BaseEngine):
 
         # 1) Query string vector (param-driven, retain the original conservative judgment)
         if param:
-            for template, desc in self.payloads:
-                # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-                _deadline = kwargs.get('deadline')
-                if _deadline is not None and time.monotonic() >= float(_deadline):
+            # 2026-12-13 (R14-Batch I deadline determinism): mirror the EL three-layer
+            # budget (ELInjectionEngine.check): deterministic attempt cap
+            # (settings.el_max_payload_attempts, shared with EL) decides how many
+            # payloads run; the wall-clock deadline stays only as a fallback and is
+            # quantized to 100ms buckets. The criterion actually used is recorded
+            # via the pp_budget_criterion field on findings from this loop.
+            _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+            _deadline = kwargs.get('deadline')
+            _deadline_quant = (
+                None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+            )
+            _budget_criterion = (
+                f"attempt_cap[{_attempt_cap}]"
+                if _attempt_cap > 0 else "deadline_quantized_100ms"
+            )
+            for _pp_idx, (template, desc) in enumerate(self.payloads):
+                if _attempt_cap > 0 and _pp_idx >= _attempt_cap:
+                    self.log_debug(
+                        f"原型污染 budget exhausted deterministically ({param}): "
+                        f"{_pp_idx}/{_attempt_cap} payloads attempted"
+                    )
+                    break
+                if (_attempt_cap <= 0 and _deadline_quant is not None
+                        and time.monotonic() >= _deadline_quant):
+                    self.log_debug(f"原型污染 wall-clock budget exhausted (100ms-quantized, {param})")
                     break
                 attack_url = self._build_query_url(url, param, template, marker)
                 try:
@@ -369,6 +446,7 @@ class PrototypePollutionEngine(BaseEngine):
                     continue
                 if find_signature_outside_payload(text, _PROTO_HINTS, _sent_key):
                     finding = self._make_finding(attack_url, param, f"{template}(value={marker})", desc, "Low", "low", status)
+                    finding['pp_budget_criterion'] = _budget_criterion
                     verified = await self._verify_pollution(url, marker, normal_text, session, deadline=kwargs.get('deadline'))
                     if verified:
                         finding = self._upgrade(finding, verified)
@@ -434,10 +512,24 @@ class PrototypePollutionEngine(BaseEngine):
         parsed = urlparse(url)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         probes = [url, origin + "/api", origin + "/api/user", origin + "/api/me"]
-        for p in probes:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-            if deadline is not None and time.monotonic() >= float(deadline):
-                return None
+        # 2026-12-13 (R14-Batch I deadline determinism): deterministic attempt cap
+        # (settings.el_max_payload_attempts) as primary criterion; wall-clock
+        # deadline kept as quantized-100ms fallback only.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        for _pp_probe_idx, p in enumerate(probes):
+            if _attempt_cap > 0 and _pp_probe_idx >= _attempt_cap:
+                self.log_debug(
+                    f"原型污染落地验证 budget exhausted deterministically: "
+                    f"{_pp_probe_idx}/{_attempt_cap} probes attempted"
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug("原型污染落地验证 wall-clock budget exhausted (100ms-quantized)")
+                break
             try:
                 resp = await async_get(p, session=session, timeout=settings.timeout, no_retry=True)
             except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
