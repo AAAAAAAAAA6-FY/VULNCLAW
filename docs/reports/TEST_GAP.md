@@ -13,7 +13,7 @@
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
 - 测试文件：**652** 个
-- 测试函数：**8959** 个
+- 测试函数：**8962** 个
 - 引擎总数：**104** ｜ 有测试提及（AST 口径）：**104** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 - 深度缺口（严格口径）：**17** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
@@ -518,6 +518,7 @@
 | test_budget_atomic_reserve.py | 6 |
 | test_capability_chains_unwired_whitelist.py | 6 |
 | test_code_audit_exit_code.py | 6 |
+| test_cookie_xor_probe.py | 6 |
 | test_ctf_scoring.py | 6 |
 | test_deadfix_p23.py | 6 |
 | test_dom_xss_static_signal.py | 6 |
@@ -654,7 +655,6 @@
 | test_ci_workflow.py | 3 |
 | test_cmdi_wildcard_probe.py | 3 |
 | test_confirm_scoring.py | 3 |
-| test_cookie_xor_probe.py | 3 |
 | test_crawler_fetch_failure_guard.py | 3 |
 | test_dead_export_guard.py | 3 |
 | test_deep_chimera.py | 3 |
