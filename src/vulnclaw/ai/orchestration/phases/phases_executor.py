@@ -157,7 +157,7 @@ async def _ai_reshuffle_engines(self, processed: int) -> None:
     try:
         from vulnclaw.ai.core import get_llm_client
         client = get_llm_client()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - LLM client 不可用时跳过重排，降级不阻断主流程
         return
     findings_by_engine: Dict[str, int] = {}
     for f in list(getattr(self, "findings", []) or []):
@@ -289,7 +289,7 @@ def _authority_allows(url: str, authorities) -> bool:
     try:
         p = _up(str(url or ""))
         host = (p.hostname or "").lower()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - URL 解析失败视为未授权主机
         return False
     if not host:
         return False
@@ -297,7 +297,7 @@ def _authority_allows(url: str, authorities) -> bool:
         try:
             ap = _up(str(a))
             ah = (ap.hostname or "").lower().lstrip("*.")
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 单条 authority 解析失败跳过该条，不影响其余白名单
             continue
         if not ah or not (host == ah or host.endswith("." + ah)):
             continue
@@ -350,7 +350,7 @@ def _engine_task_target_allowed(self, task) -> tuple:
             f"{[str(a) for a in authorities] or '无'}）"
             "—— ALLOWED_SCOPE 只是上界，非授权"
         )
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:  # noqa: BLE001 - 域校验内部异常统一按未授权返回，不放行
         return False, f"域校验异常: {_e}"
 
 
@@ -402,7 +402,7 @@ async def _run_business_logic_scan(self):
                 self._add_finding(r)
                 self._business_findings += 1
                 logger.info(f"   📌 业务逻辑: {r.get('type')}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - 业务逻辑扫描失败告警后继续，不阻断整体扫描
         logger.warning(f"⚠️ 业务逻辑扫描失败: {e}")
 async def _run_api_version_scan(self):
     try:
@@ -414,7 +414,7 @@ async def _run_api_version_scan(self):
                 self._add_finding(r)
                 self._api_version_findings += 1
                 logger.info(f"   📌 API版本: {r.get('type')}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - API 版本扫描失败告警后继续
         logger.warning(f"⚠️ API版本差异扫描失败: {e}")
 async def _run_smuggling_scan(self):
     try:
@@ -426,7 +426,7 @@ async def _run_smuggling_scan(self):
                 self._add_finding(r)
                 self._smuggling_findings += 1
                 logger.info(f"   🩹 请求走私: {r.get('type')}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - 请求走私扫描失败告警后继续
         logger.warning(f"⚠️ 请求走私扫描失败: {e}")
 async def _run_http2_ws_scan(self):
     try:
@@ -438,7 +438,7 @@ async def _run_http2_ws_scan(self):
                 self._add_finding(r)
                 self._http2_ws_findings += 1
                 logger.info(f"   🔌 HTTP2/WS: {r.get('type')}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - HTTP2/WS 扫描失败告警后继续
         logger.warning(f"⚠️ HTTP2/WS扫描失败: {e}")
 async def _run_cache_poison_scan(self):
     try:
@@ -450,7 +450,7 @@ async def _run_cache_poison_scan(self):
                 self._add_finding(r)
                 self._cache_poison_findings += 1
                 logger.info(f"   🔗 缓存投毒: {r.get('type')}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 - 缓存投毒扫描失败告警后继续
         logger.warning(f"⚠️ 缓存投毒扫描失败: {e}")
 
 
@@ -477,7 +477,7 @@ async def _execute_with_limiting(self):
     try:
         from vulnclaw.core.session_watchdog import reset as _wd_reset
         _wd_reset()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 会话看门狗复位失败不阻断本轮扫描
         audit_suppressed()
     # 2026-12-06 WAF 哨兵：每轮开始软复位（2026-12-07 Round67 破案：WAF 拦截是主机持续属性，
     # 硬 reset 在轮边界制造失忆窗口——降级态下回注失败样本时哨兵已被清空，WAF 拦截样本
@@ -631,7 +631,7 @@ async def _execute_with_limiting(self):
             except asyncio.CancelledError:
                 logger.warning(f"   ⛔ [w{worker_id}] worker 被 CancelledError 终止 (task={task_id})")
                 raise
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - 单任务异常隔离在 worker 内，不拖垮整体执行
                 logger.warning(f"   ❌ [w{worker_id}] 任务异常: "
                                f"{task.get('engine', '?')}/{task.get('param', '')} - {e}")
                 # 2026-11-19：瞬态失败（超时/限流/供应商 5xx）允许有界重试；
@@ -640,7 +640,7 @@ async def _execute_with_limiting(self):
                     await self.task_queue.complete_task(
                         task_id, success=False,
                         transient=bool(_looks_like_provider_error(e)))
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - 任务状态标记失败仅静默审计，不影响 worker 继续
                     audit_suppressed()
                 continue
             finally:
@@ -670,7 +670,7 @@ async def _execute_with_limiting(self):
                                 f"   🔧 模型调用: "
                                 f"{', '.join([f'{k}:{v}' for k, v in per_model.items()])}"
                             )
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001 - per_model 用量展示失败可忽略，不影响任务结果
                         pass
             _ = result
     async def _sentinel_guard():
@@ -694,7 +694,7 @@ async def _execute_with_limiting(self):
                 try:
                     drained = await self.task_queue.is_drained()
                     fail = 0
-                except Exception as _qd:  # noqa: BLE001
+                except Exception as _qd:  # noqa: BLE001 - drained 探测失败计数重试，容忍队列瞬时不可用
                     fail += 1
                     if fail >= 5:
                         break
@@ -708,7 +708,7 @@ async def _execute_with_limiting(self):
             if not queue_ended.is_set():
                 try:
                     await self.task_queue.mark_production_done(num_consumers=MAX_CONCURRENT)
-                except Exception as _mp:  # noqa: BLE001
+                except Exception as _mp:  # noqa: BLE001 - 兑底广播 sentinel 失败仅告警，不阻断收尾
                     logger.warning(f"⛔ [sentinel] 兑底广播 sentinel 失败: {_mp}")
                 queue_ended.set()
     # ============================================================
@@ -795,11 +795,11 @@ async def _execute_with_limiting(self):
                         try:
                             await self.task_queue.complete_task(_tid, success=False)
                             _reaped += 1
-                        except Exception:  # noqa: BLE001
+                        except Exception:  # noqa: BLE001 - 滞留任务回收失败仅审计静默，继续回收下一条
                             audit_suppressed()
                         try:
                             self._task_pick_ts.pop(_tid, None)
-                        except Exception:  # noqa: BLE001
+                        except Exception:  # noqa: BLE001 - pick 时间戳清理失败仅审计静默
                             audit_suppressed()
                     if _reaped:
                         logger.warning(
@@ -807,7 +807,7 @@ async def _execute_with_limiting(self):
                             f"解除 drained 阻塞"
                         )
                 logger.info(info)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - watchdog 主循环异常告警后继续，不终止看门狗
                 logger.warning(f"   👁 [watchdog] 异常: {e}")
 
     watchdog = asyncio.create_task(_watchdog())

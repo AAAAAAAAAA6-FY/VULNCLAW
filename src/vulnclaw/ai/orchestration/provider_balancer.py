@@ -145,7 +145,7 @@ class ProviderBalancer:
                         import json as _json
                         try:
                             declared = _json.loads(_s)
-                        except Exception:  # noqa: BLE001
+                        except Exception:  # noqa: BLE001 - JSON 声明解析失败回退手工切分（容忍脏配置）
                             declared = [x.strip().strip('"').strip("'")
                                         for x in _s.strip("[]").split(",") if x.strip()]
                     else:
