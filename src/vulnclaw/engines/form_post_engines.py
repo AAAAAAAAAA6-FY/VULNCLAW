@@ -631,7 +631,7 @@ class FormStoredXSSEngine(BaseEngine):
         # 2026-12-13 (R14-G StoredXSS deadline determinism): deterministic
         # attempt cap is the primary budget; quantized wall-clock is
         # fallback-only (cap>0). Criterion recorded on each finding.
-        _attempt_cap = max(0, int(getattr(settings, "el_max_payload_attempts", 0) or 0))
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
         _budget_criterion = (
             f"attempt_cap[{_attempt_cap}]"
             if _attempt_cap > 0 else "deadline_quantized_100ms"
