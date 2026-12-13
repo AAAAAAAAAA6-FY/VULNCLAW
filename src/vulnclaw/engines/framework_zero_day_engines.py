@@ -100,9 +100,29 @@ async def _run_oob_scan(
         obs_http = f"{_local_base}/{token}"
         obs_tcp = f"{ldap_host}/{token}"              # -> ldap://127.0.0.1:PORT/{token}/a
         sent = 0
+        # 2026-12-13 (R14-H OOB budget determinism): mirror the EL three-layer budget
+        # (ELInjectionEngine.check). Legacy criterion was bare wall-clock
+        # (time.monotonic() >= deadline); its cutoff drifted across rounds with
+        # bundle semaphore wait and QPS throttling. New criterion: a deterministic
+        # attempt cap (settings.el_max_payload_attempts, shared with EL - no new
+        # settings key) gates requests sent; the wall-clock deadline stays only as
+        # a fallback quantized to 100ms buckets. The criterion actually used is
+        # recorded in the finding's oob_budget_criterion field.
+        _fw_attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _fw_deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        _fw_budget_criterion = (
+            f"attempt_cap[{_fw_attempt_cap}]"
+            if _fw_attempt_cap > 0 else "deadline_quantized_100ms"
+        )
         for template in payload_templates:
-            # 2026-11-17 lossless early-exit: stop before the deadline, keep findings.
-            if deadline is not None and time.monotonic() >= float(deadline):
+            if _fw_attempt_cap > 0 and sent >= _fw_attempt_cap:
+                logger.debug(f"[{engine_name}] OOB budget exhausted deterministically ({sent}/{_fw_attempt_cap} requests sent)")
+                return None
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
+                logger.debug(f"[{engine_name}] OOB wall-clock budget exhausted (100ms-quantized)")
                 return None
             t_lower = template.lower()
             if "dns:" in t_lower or "getbyname" in t_lower:
@@ -141,6 +161,7 @@ async def _run_oob_scan(
                 'detail': obs_http if chan == 'http' else f"{_local_ldap}/{token}",
                 'reproduce': f"curl -s --max-time 5 '{obs_http}'",
             },
+            'oob_budget_criterion': _fw_budget_criterion,
             'recommendation': recommendation,
         })
 
@@ -158,9 +179,28 @@ async def _run_oob_scan(
     obs_dns = probe.get("dns") or f"{token}.{probe['domain']}"  # URL-type channels (webhook/selfhost) have no DNS form, make_probe's dns slot has been bottomed out as callback URL, no self-parsing as {token}.{domain} here.
     logger.debug(f"[{engine_name}] OOB 盲打 -> {obs_dns}")
 
+    # 2026-12-13 (R14-H OOB budget determinism): mirror the EL three-layer budget
+    # (ELInjectionEngine.check): deterministic attempt cap gates requests sent
+    # (this phase owns its own counter because the local-OOB branch above always
+    # returns and may have skipped counter init); wall-clock stays only as a
+    # 100ms-quantized fallback (cap=0 only). Criterion recorded in the finding's
+    # oob_budget_criterion field.
+    _fw_attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+    _fw_deadline_quant = (
+        None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+    )
+    _fw_budget_criterion = (
+        f"attempt_cap[{_fw_attempt_cap}]"
+        if _fw_attempt_cap > 0 else "deadline_quantized_100ms"
+    )
+    _sent_main = 0
     for template in payload_templates:
-        # 2026-11-17 lossless early-exit: stop before the deadline, keep findings.
-        if deadline is not None and time.monotonic() >= float(deadline):
+        if _fw_attempt_cap > 0 and _sent_main >= _fw_attempt_cap:
+            logger.debug(f"[{engine_name}] OOB budget exhausted deterministically ({_sent_main}/{_fw_attempt_cap} requests sent)")
+            return None
+        if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                and time.monotonic() >= _fw_deadline_quant):
+            logger.debug(f"[{engine_name}] OOB wall-clock budget exhausted (100ms-quantized)")
             return None
         payload = template.replace("{OBS_HTTP}", obs_http).replace("{OBS_DNS}", obs_dns)
         attack_url = build_attack_url(url, param, payload, parsed_query)
@@ -168,13 +208,18 @@ async def _run_oob_scan(
             await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True, allow_redirects=False)
         except Exception:  # noqa: BLE001
             pass
+        _sent_main += 1
         await asyncio.sleep(0.4)
 
     _proto_probes = getattr(ch, "protocol_probes", None)
     if _proto_probes is not None:
         for _proto, _cb in (_proto_probes(token) or {}).items():
-            # 2026-11-17 lossless early-exit: stop before the deadline, keep findings.
-            if deadline is not None and time.monotonic() >= float(deadline):
+            if _fw_attempt_cap > 0 and _sent_main >= _fw_attempt_cap:
+                logger.debug(f"[{engine_name}] OOB protocol-probe budget exhausted deterministically ({_sent_main}/{_fw_attempt_cap})")
+                return None
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
+                logger.debug(f"[{engine_name}] OOB protocol-probe wall-clock budget exhausted (100ms-quantized)")
                 return None
             if _proto in ("dns", "http", "https"):
                 continue
@@ -183,6 +228,7 @@ async def _run_oob_scan(
                 await async_get(_probe_url, session=session, timeout=settings.timeout, no_retry=True, allow_redirects=False)
             except Exception:  # noqa: BLE001
                 pass
+            _sent_main += 1
             await asyncio.sleep(0.2)
 
     hits = await ch.wait_for_interaction(token, timeout=oob_wait,
@@ -212,6 +258,7 @@ async def _run_oob_scan(
             'callback_time': ts,
             'reproduce': repro_curl,
         },
+        'oob_budget_criterion': _fw_budget_criterion,
         'recommendation': recommendation,
     })
 
@@ -362,9 +409,27 @@ class Log4ShellEngine(BaseEngine):
         _fresh = [(u, p) for (u, p) in _candidates if u not in _dedup]
         if not _fresh:
             return None
-        for _post_url, _pparam in _fresh[:self.SELF_PROBE_MAX_POSTS]:
+        # 2026-12-13 (R14-H deadline determinism): the known-endpoint probe loop
+        # gains the shared deterministic attempt cap (el_max_payload_attempts)
+        # with a 100ms-quantized wall-clock fallback (cap=0 only).
+        _probe_attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _probe_deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        _probe_budget_criterion = (
+            f"attempt_cap[{_probe_attempt_cap}]"
+            if _probe_attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _probe_i, (_post_url, _pparam) in enumerate(_fresh[:self.SELF_PROBE_MAX_POSTS]):
             _dedup.add(_post_url)
-            if deadline is not None and time.monotonic() >= float(deadline):
+            if _probe_attempt_cap > 0 and _probe_i >= _probe_attempt_cap:
+                self.log_debug(
+                    f"Log4Shell probe budget exhausted deterministically: "
+                    f"{_probe_i}/{_probe_attempt_cap} posts attempted"
+                )
+                break
+            if (_probe_attempt_cap <= 0 and _probe_deadline_quant is not None
+                    and time.monotonic() >= _probe_deadline_quant):
                 break
             _ptoken = secrets.token_hex(8)
             _pj = '${jndi:ldap://' + _ldaphost + '/' + _ptoken + '}'
@@ -381,6 +446,7 @@ class Log4ShellEngine(BaseEngine):
                     'payload': _pj,
                     'type': 'Log4j2 JNDI 注入(POST form 目标级自探针·本地回环实锤)',
                     'severity': 'Critical',
+                    'log4shell_budget_criterion': _probe_budget_criterion,
                     'engine_confidence': '高',
                     'confidence': 'high',
                     'probe_source': 'target-self-probe',
@@ -423,8 +489,22 @@ class Log4ShellEngine(BaseEngine):
             _base_url = url
         _base_samples: List[float] = []
         _base_statuses: List[int] = []
+        # 2026-12-13 (R14-H deadline determinism): the deterministic attempt cap
+        # (el_max_payload_attempts) bounds PAYLOAD loops (payload echo + jndi
+        # time-diff vectors); baseline sampling below is a fixed-size measurement
+        # leg, not payload attempts. Wall-clock stays as a 100ms-quantized fallback
+        # (cap=0 only). The payload loop records log4shell_budget_criterion.
+        _fw_attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _fw_deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _fw_budget_criterion = (
+            f"attempt_cap[{_fw_attempt_cap}]"
+            if _fw_attempt_cap > 0 else "deadline_quantized_100ms"
+        )
         for _bi in range(self.JNDI_TIME_SAMPLES):
-            if _deadline and time.monotonic() >= _deadline:
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
                 break
             try:
                 _t0 = time.monotonic()
@@ -447,9 +527,20 @@ class Log4ShellEngine(BaseEngine):
             and _base_spread < self.JNDI_TIME_MAX_BASE_SPREAD_S
         )
 
-        for payload, desc in self.payloads:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep confirmed findings.
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        for _payload_i, (payload, desc) in enumerate(self.payloads):
+            # 2026-12-13 (R14-H deadline determinism): deterministic attempt cap is
+            # the primary cutoff; bare wall-clock becomes a 100ms-quantized
+            # fallback used only when the cap is 0. The criterion actually used is
+            # recorded in findings as log4shell_budget_criterion.
+            if _fw_attempt_cap > 0 and _payload_i >= _fw_attempt_cap:
+                self.log_debug(
+                    f"Log4Shell budget exhausted deterministically ({param}): "
+                    f"{_payload_i}/{_fw_attempt_cap} payloads attempted"
+                )
+                break
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
+                self.log_debug(f"Log4Shell wall-clock budget exhausted (100ms-quantized, {param})")
                 break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -500,6 +591,7 @@ class Log4ShellEngine(BaseEngine):
                         'confidence': _fw_conf_e,
                         'evidence': _fw_evidence,
                         'status_code': status,
+                        'log4shell_budget_criterion': _fw_budget_criterion,
                         'recommendation': '升级 Log4j2 至 2.17.1+，禁用 JNDI Lookup，或设置 log4j2.formatMsgNoLookups=true',
                     }
                     return enrich_finding(finding)
@@ -560,7 +652,19 @@ class Log4ShellEngine(BaseEngine):
             ("${jndi:ldap://127.0.0.1:1389/x}", "jndi-ldap 延时探测"),
             ("${jndi:dns://127.0.0.1/x}", "jndi-dns 延时探测"),
         ]
-        for _jp, _jd in _jndi_time_payloads:
+        # R14-H: the time-diff vectors are payload attempts too - they share the
+        # same deterministic cap with the payload echo loop (total budget).
+        _fw_payloads_used = (
+            min(_fw_attempt_cap, len(self.payloads))
+            if _fw_attempt_cap > 0 else len(self.payloads)
+        )
+        for _jp_i, (_jp, _jd) in enumerate(_jndi_time_payloads):
+            if _fw_attempt_cap > 0 and _fw_payloads_used + _jp_i >= _fw_attempt_cap:
+                self.log_debug(
+                    f"Log4Shell time-diff budget exhausted deterministically "
+                    f"({_fw_payloads_used}+{_jp_i}/{_fw_attempt_cap})"
+                )
+                break
             if len(_base_samples) < self.JNDI_TIME_SAMPLES:
                 self.log_debug(
                     f"Log4Shell 时间差分线跳过：基线仅采到 {len(_base_samples)}/"
@@ -572,7 +676,8 @@ class Log4ShellEngine(BaseEngine):
             _atk_status_samples: List[int] = []
             _last_status = 0
             for _ai in range(self.JNDI_TIME_SAMPLES):
-                if _deadline and time.monotonic() >= _deadline:
+                if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                        and time.monotonic() >= _fw_deadline_quant):
                     break
                 try:
                     _t0 = time.monotonic()
@@ -767,12 +872,27 @@ class FastjsonDeserializationEngine(BaseEngine):
 
         _attempted = _SELF_PROBE_ATTEMPTED.setdefault('fastjson_post_body', set())
         _post_budget_used = 0
+        # 2026-12-13 (R14-H deadline determinism): shared deterministic attempt cap
+        # (el_max_payload_attempts) is the primary cutoff; wall-clock becomes a
+        # 100ms-quantized fallback (cap=0 only). Criterion recorded as
+        # fastjson_budget_criterion in probe findings.
+        _probe_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _probe_deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        _probe_budget_criterion = (
+            f"attempt_cap[{_probe_cap}]"
+            if _probe_cap > 0 else "deadline_quantized_100ms"
+        )
         for _ep in self.POST_PROBE_ENDPOINTS:
             _post_url = _base + _ep
             if _post_url in _attempted:
                 continue
             _attempted.add(_post_url)
-            if deadline is not None and time.monotonic() >= float(deadline):
+            if _probe_cap > 0 and _post_budget_used >= _probe_cap:
+                break
+            if (_probe_cap <= 0 and _probe_deadline_quant is not None
+                    and time.monotonic() >= _probe_deadline_quant):
                 break
             if _post_budget_used >= self.POST_PROBE_MAX_POSTS:
                 break
@@ -811,6 +931,7 @@ class FastjsonDeserializationEngine(BaseEngine):
                     'payload': json.dumps(self.POST_PROBE_PAYLOAD)[:40],
                     'type': 'Fastjson反序列化(autoType-POST body 自探针)',
                     'severity': 'Critical',
+                    'fastjson_budget_criterion': _probe_budget_criterion,
                     'engine_confidence': '中',
                     'confidence': 'medium',
                     'evidence': (
@@ -838,9 +959,28 @@ class FastjsonDeserializationEngine(BaseEngine):
         normal_text = self.get_normal_text(normal_resp) or ""
 
         _deadline = kwargs.get('deadline')
-        for payload, desc in self.payloads:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep confirmed findings.
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # 2026-12-13 (R14-H deadline determinism): mirror the EL three-layer budget
+        # (ELInjectionEngine.check): deterministic attempt cap (el_max_payload_attempts)
+        # decides how many payloads run; wall-clock stays only as a 100ms-quantized
+        # fallback (cap=0 only); criterion recorded as fastjson_budget_criterion.
+        _fw_attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _fw_deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _fw_budget_criterion = (
+            f"attempt_cap[{_fw_attempt_cap}]"
+            if _fw_attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _payload_i, (payload, desc) in enumerate(self.payloads):
+            if _fw_attempt_cap > 0 and _payload_i >= _fw_attempt_cap:
+                self.log_debug(
+                    f"Fastjson budget exhausted deterministically ({param}): "
+                    f"{_payload_i}/{_fw_attempt_cap} payloads attempted"
+                )
+                break
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
+                self.log_debug(f"Fastjson wall-clock budget exhausted (100ms-quantized, {param})")
                 break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -863,6 +1003,7 @@ class FastjsonDeserializationEngine(BaseEngine):
                     'payload': payload[:40],
                     'type': f'Fastjson反序列化({desc})',
                     'severity': 'Critical',
+                    'fastjson_budget_criterion': _fw_budget_criterion,
                     'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': f'注入 JSON 后响应出现 Fastjson 错误特征 `{sig}`,基线无 —— autoType 解析在处理，可能可触发 JNDI 链',
@@ -965,9 +1106,23 @@ class Struts2OGNLEngine(BaseEngine):
         _used = 0
         # 第二观测面（2026-12-10 真靶场校准）：OGNL 清排除类后写响应头 nonce。
         # 静默 200 目标（无回显面）亦可实锤；判据=探针独有头回读，零 FP。
+        # 2026-12-13 (R14-H deadline determinism): deterministic attempt cap
+        # (el_max_payload_attempts) is the primary cutoff; wall-clock becomes a
+        # 100ms-quantized fallback (cap=0 only); criterion recorded as
+        # struts2_ognl_budget_criterion in probe findings.
+        _probe_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _probe_deadline_quant = (
+            None if deadline is None else (float(deadline) // 0.1 + 1.0) * 0.1
+        )
+        _probe_budget_criterion = (
+            f"attempt_cap[{_probe_cap}]"
+            if _probe_cap > 0 else "deadline_quantized_100ms"
+        )
         for _hep in self._S2045_HEADER_ENDPOINTS:
             if _used >= self._S2045_MAX_REQUESTS or (
-                deadline is not None and time.monotonic() >= float(deadline)):
+                    _probe_cap > 0 and _used >= _probe_cap) or (
+                    _probe_cap <= 0 and _probe_deadline_quant is not None
+                    and time.monotonic() >= _probe_deadline_quant):
                 break
             _hkey = _base + _hep + "|header"
             if _hkey in _attempted:
@@ -999,12 +1154,15 @@ class Struts2OGNLEngine(BaseEngine):
                     "evidence": f"Content-Type 注入 OGNL 后响应出现探针独有头 {self._S2045_HEADER_NAME}: CONFIRMED —— OGNL 被服务端完整求值（清排除类+写响应头），静默 200 无回显面目标亦可判定，S2-045 实锤",
                     "status_code": _hr[0],
                     "probe_source": "target-self-probe",
+                    "struts2_ognl_budget_criterion": _probe_budget_criterion,
                     "recommendation": "升级 Struts2 至 2.3.32+/2.5.10.1+（S2-045 修复版），或过滤 Content-Type 中的 OGNL 表达式",
                 })
         for _ep in self._S2045_ENDPOINTS:
             for _ct in self._S2045_CT_PAYLOADS:
                 if _used >= self._S2045_MAX_REQUESTS or (
-                    deadline is not None and time.monotonic() >= float(deadline)):
+                    _probe_cap > 0 and _used >= _probe_cap) or (
+                    _probe_cap <= 0 and _probe_deadline_quant is not None
+                    and time.monotonic() >= _probe_deadline_quant):
                     break
                 _key = _base + _ep + "|" + _ct
                 if _key in _attempted:
@@ -1038,6 +1196,7 @@ class Struts2OGNLEngine(BaseEngine):
                         "evidence": f"Content-Type 注入 OGNL {_ct} 后响应回显运算结果 {_expected}（字面量消失、基线无）—— Jakarta Multipart 对 header 求值，S2-045 实锤路径",
                         "status_code": _st,
                         "probe_source": "target-self-probe",
+                        "struts2_ognl_budget_criterion": _probe_budget_criterion,
                         "recommendation": "升级 Struts2 至 2.3.32+/2.5.10.1+（S2-045 修复版），或过滤 Content-Type 中的 OGNL 表达式",
                     })
                 _sig = find_signature_outside_payload(_tx, self.OGNL_ERROR_PATTERNS, _ct)
@@ -1069,9 +1228,28 @@ class Struts2OGNLEngine(BaseEngine):
         normal_text = self.get_normal_text(normal_resp) or ""
 
         _deadline = kwargs.get('deadline')
-        for payload, expected in self.MATH_HITS:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep confirmed findings.
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # 2026-12-13 (R14-H deadline determinism): mirror the EL three-layer budget
+        # (ELInjectionEngine.check): deterministic attempt cap (el_max_payload_attempts)
+        # decides how many payloads run; wall-clock stays only as a 100ms-quantized
+        # fallback (cap=0 only); criterion recorded as struts2_ognl_budget_criterion.
+        _fw_attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _fw_deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _fw_budget_criterion = (
+            f"attempt_cap[{_fw_attempt_cap}]"
+            if _fw_attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _math_i, (payload, expected) in enumerate(self.MATH_HITS):
+            if _fw_attempt_cap > 0 and _math_i >= _fw_attempt_cap:
+                self.log_debug(
+                    f"OGNL budget exhausted deterministically ({param}): "
+                    f"{_math_i}/{_fw_attempt_cap} payloads attempted"
+                )
+                break
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
+                self.log_debug(f"OGNL wall-clock budget exhausted (100ms-quantized, {param})")
                 break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -1096,14 +1274,26 @@ class Struts2OGNLEngine(BaseEngine):
                     'confidence': 'high',
                     'evidence': f'注入 OGNL `{payload}` 后响应回显运算结果 `{expected}`（字面量消失、基线无）—— OGNL 被服务端求值，可能可 RCE',
                     'status_code': status,
+                    'struts2_ognl_budget_criterion': _fw_budget_criterion,
                     'recommendation': '升级 Struts2 至官方安全版本（修复 S2-xxx）',
                 }
                 return enrich_finding(finding)
 
         # Backup: error fingerprint
-        for payload, _exp in self.MATH_HITS[:2]:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep confirmed findings.
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # R14-H: shares the deterministic cap with the math-echo loop above so the
+        # TOTAL payload attempts of this engine stay bounded by
+        # el_max_payload_attempts (EL total-budget semantics).
+        _fw_used = (min(_fw_attempt_cap, len(self.MATH_HITS))
+                    if _fw_attempt_cap > 0 else len(self.MATH_HITS))
+        for _exp_i, (payload, _exp) in enumerate(self.MATH_HITS[:2]):
+            if _fw_attempt_cap > 0 and _fw_used + _exp_i >= _fw_attempt_cap:
+                self.log_debug(
+                    f"OGNL error-fingerprint budget exhausted deterministically "
+                    f"({_fw_used}+{_exp_i}/{_fw_attempt_cap})"
+                )
+                break
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
                 break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -1128,6 +1318,7 @@ class Struts2OGNLEngine(BaseEngine):
                     'engine_confidence': '中',
                     'confidence': 'medium',
                     'evidence': f'注入 OGNL `{payload}` 后响应出现 `{sig}` 错误特征（基线无）',
+                    'struts2_ognl_budget_criterion': _fw_budget_criterion,
                     'recommendation': '升级 Struts2 至最新安全版本',
                 }
                 return enrich_finding(finding)
@@ -1191,9 +1382,28 @@ class Spring4ShellEngine(BaseEngine):
     ) -> Optional[Dict]:
         normal_text = self.get_normal_text(normal_resp) or ""
         _deadline = kwargs.get('deadline')
-        for payload in self.S4S_PAYLOADS:
-            # 2026-11-16 lossless early-exit: stop before the deadline, keep confirmed findings.
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+        # 2026-12-13 (R14-H deadline determinism): mirror the EL three-layer budget
+        # (ELInjectionEngine.check): deterministic attempt cap (el_max_payload_attempts)
+        # decides how many payloads run; wall-clock stays only as a 100ms-quantized
+        # fallback (cap=0 only); criterion recorded as spring4shell_budget_criterion.
+        _fw_attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _fw_deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _fw_budget_criterion = (
+            f"attempt_cap[{_fw_attempt_cap}]"
+            if _fw_attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        for _s4s_i, payload in enumerate(self.S4S_PAYLOADS):
+            if _fw_attempt_cap > 0 and _s4s_i >= _fw_attempt_cap:
+                self.log_debug(
+                    f"Spring4Shell budget exhausted deterministically ({param}): "
+                    f"{_s4s_i}/{_fw_attempt_cap} payloads attempted"
+                )
+                break
+            if (_fw_attempt_cap <= 0 and _fw_deadline_quant is not None
+                    and time.monotonic() >= _fw_deadline_quant):
+                self.log_debug(f"Spring4Shell wall-clock budget exhausted (100ms-quantized, {param})")
                 break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -1216,6 +1426,7 @@ class Spring4ShellEngine(BaseEngine):
                     'payload': payload[:60],
                     'type': 'Spring4Shell-疑似(参数解析特征)',
                     'severity': 'High',
+                    'spring4shell_budget_criterion': _fw_budget_criterion,
                     'engine_confidence': '中',
                     'confidence': 'medium',
                     'evidence': f'注入 `class.module.*` 命名参数后响应出现 `{_sig}` 特征（基线无、且该出现不在 payload 反射区间内）：疑似进入 Spring 参数绑定，建议人工验证是否可写 JSP 实现 RCE',
