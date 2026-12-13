@@ -880,3 +880,101 @@ class TestDrainCapAttackFloor:
         assert 'attack_budget = max(attack_budget, _outer * 0.75)' in src, 'drain+cap 下限提升缺失'
         # 条件必须限定 completeness 模式且 hard cap > 0（非 drain 场景不得动预算）
         assert 'float(settings.scan_drain_hard_cap_s or 0) > 0:' in src, 'cap>0 限定缺失'
+
+
+class TestFingerprintInvisibleVendorProbes:
+    """r14f 复扫回归（r14j）：厂商探针引擎豁免——指纹不可见族补 fastjson/shiro。
+
+    根因：fastjson_deserialization / shiro_rememberme 是 POST-only 厂商探针
+    （payload 不进首页 HTML/JS），recon 指纹「看不见」⇒ LLM 开局规划
+    （source=llm+heuristic）按指纹裁剪必误杀——r14f 实测 fastjson C1→C0、
+    shiro H8→H1（bandit hits>0 排除 bandit_dormant 根因）。修复：注册名
+    补进 FINGERPRINT_INVISIBLE_ENGINES，豁免 ai_plan 与 bandit_dormant
+    两路裁剪（P0 兜底之外的第二层漏报防线）。
+    """
+
+    _VENDOR_PROBES = ("fastjson_deserialization", "shiro_rememberme")
+
+    def test_vendor_probes_in_exemption_table(self):
+        # 两个厂商探针引擎注册名进豁免表（注册名与引擎注册表逐字一致）
+        from vulnclaw.core.engine_plan import FINGERPRINT_INVISIBLE_ENGINES
+        for eng in self._VENDOR_PROBES:
+            assert eng in FINGERPRINT_INVISIBLE_ENGINES
+        # 既有豁免不回归：R151 两 llm 引擎保留
+        for legacy in ("llm_injection", "llm_agent_injection"):
+            assert legacy in FINGERPRINT_INVISIBLE_ENGINES
+
+    @pytest.mark.asyncio
+    async def test_ai_plan_does_not_cull_vendor_probes(self):
+        # LLM 开局规划把两探针提进 disable ⇒ 终局闸门豁免生效（不被裁剪）；
+        # 普通引擎仍正常裁剪——豁免不是全量不过滤。
+        from vulnclaw.core import engine_plan as _ep
+        import vulnclaw.ai.orchestration.decision_layers as _dl
+        import vulnclaw.ai.core as _aicore
+
+        captured = {}
+
+        class _FakeClient:
+            async def ask(self, prompt, **kw):
+                captured['prompt'] = prompt
+                return ('{"enable": [], "disable": ["fastjson_deserialization",'
+                        ' "shiro_rememberme", "backup_file_leak"]}')
+
+        _ot3, _oc = _dl.three_layer_enabled, _aicore.get_llm_client
+        _dl.three_layer_enabled = lambda: True
+        _aicore.get_llm_client = lambda *a, **k: _FakeClient()
+        try:
+            plan = await _ep.build_engine_plan(
+                {"tech_stack": ["php"]},
+                ["fastjson_deserialization", "shiro_rememberme",
+                 "backup_file_leak", "sqli"],
+            )
+        finally:
+            _dl.three_layer_enabled = _ot3
+            _aicore.get_llm_client = _oc
+        assert plan["source"] == "llm+heuristic"
+        disabled = {d["engine"] for d in plan["disable"]}
+        assert "fastjson_deserialization" not in disabled
+        assert "shiro_rememberme" not in disabled
+        assert "backup_file_leak" in disabled
+
+    def test_bandit_dormant_does_not_nominate_vendor_probes(self, tmp_path, monkeypatch):
+        # bandit_dormant 路同样豁免：零命中统计不再提名两探针引擎；既有 dormant 行为不回归。
+        from vulnclaw.core import engine_plan as _ep
+        state = tmp_path / "bandit.json"
+        state.write_text(json.dumps({"stats": {
+            "v2|java|q|fastjson_deserialization||": {"hits": 0, "fails": 20},
+            "v2|java|q|shiro_rememberme||": {"hits": 0, "fails": 20},
+            "v2|java|q|ghost_scanner||": {"hits": 0, "fails": 20},
+        }}), encoding="utf-8")
+        monkeypatch.setattr(_ep.settings, "rl_bandit_enabled", True)
+        monkeypatch.setattr(_ep.settings, "rl_bandit_state_path", str(state))
+        monkeypatch.setattr(_ep.settings, "engine_plan_bandit_min_samples", 12)
+        out = _ep._bandit_dormant_engines(
+            {"tech_stack": ["java"]},
+            {"fastjson_deserialization", "shiro_rememberme", "ghost_scanner"},
+        )
+        names = [d["engine"] for d in out]
+        assert "fastjson_deserialization" not in names
+        assert "shiro_rememberme" not in names
+        assert "ghost_scanner" in names
+
+    @pytest.mark.asyncio
+    async def test_heuristic_path_keeps_exemption(self):
+        # AI 关闭（纯确定性路由）时终局闸门豁免仍生效——豁免是闸门属性而非 AI 层属性。
+        from vulnclaw.core import engine_plan as _ep
+        import vulnclaw.ai.orchestration.decision_layers as _dl
+        _ot3 = _dl.three_layer_enabled
+        _dl.three_layer_enabled = lambda: False
+        try:
+            plan = await _ep.build_engine_plan(
+                {"waf_detected": "cloudflare", "forms": []},
+                ["fastjson_deserialization", "shiro_rememberme", "backup_file_leak"],
+            )
+        finally:
+            _dl.three_layer_enabled = _ot3
+        assert plan["source"] == "heuristic"
+        disabled = {d["engine"] for d in plan["disable"]}
+        assert "fastjson_deserialization" not in disabled
+        assert "shiro_rememberme" not in disabled
+        assert "backup_file_leak" in disabled

@@ -60,8 +60,14 @@ _AUTH_ENUM_CANDIDATES = ("auth_enumeration", "weak_credential", "password_reset"
 # 2026-12-09 施工⑤（R151）：指纹不可见引擎族——目标特征对 recon 不可见
 # （POST-only / 不进首页 HTML/JS），按指纹裁剪必误杀。豁免 ai_plan 与
 # bandit_dormant 两路裁剪；P0 兜底闸门之外的第二层漏报防线。
+# 2026-12-13 r14j（r14f 复扫回归）：厂商探针引擎同属指纹不可见族——
+# fastjson/shiro 漏洞特征只进 POST 探针不进首页 HTML/JS，recon 指纹
+# 看不见 ⇒ LLM 开局规划按指纹裁剪必误杀（r14f 实测 fastjson C1→C0、
+# shiro H8→H1；bandit hits>0 排除 bandit_dormant 根因）。注册名以引擎
+# 注册表为准：fastjson_deserialization / shiro_rememberme。
 FINGERPRINT_INVISIBLE_ENGINES: frozenset = frozenset({
     "llm_injection", "llm_agent_injection",
+    "fastjson_deserialization", "shiro_rememberme",
 })
 
 
@@ -378,6 +384,9 @@ async def build_engine_plan(brief: Optional[Dict], engine_names: List[str],
     # recon 指纹永远「看不见」⇒ AI 层按指纹裁剪必误杀（R32/R151 两轮实测
     # llm_injection/llm_agent_injection 被裁成零调用，而 /api/chat 探针
     # 实锤可命中）。同理 immuniweb 型 POST-only 家族一律不进指纹裁剪池。
+    # r14f 复扫回归（2026-12-13 r14j）：厂商探针 fastjson_deserialization /
+    # shiro_rememberme 同属指纹不可见族（fastjson C1→C0、shiro H8→H1，
+    # bandit hits>0 排除 dormant 根因），随豁免表一并豁免。
     plan["disable"] = [
         d for d in plan.get("disable", [])
         if isinstance(d, dict)
