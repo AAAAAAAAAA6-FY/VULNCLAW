@@ -103,6 +103,9 @@ def test_ecb_methods_wired_and_guards():
     assert "_ecb_block_stats" in methods, "块统计方法缺失"
     assert "_ecb_repeat_index" in methods, "重复块定位方法缺失"
     assert "probe_ecb_ciphertext(target, cookies, session)" in text, "scan 调用点缺失"
+    assert "probe_ecb_oracle_v2" in methods, "v2 oracle 方法缺失"
+    assert 'probe_ecb_oracle_v2(target + "?query=probe"' in text, "v2 scan 接线缺失"
+    assert "ecb_deterministic" in text, "v2 确定性判据字段缺失"
     body = text.split("async def probe_ecb_ciphertext")[1].split(chr(10) + "    async def ")[0]
     assert "analyzed >= 8" in body, "回显候选限量 8 缺失"
     assert "probes >= 4" in body, "主动探针限量 4 缺失"

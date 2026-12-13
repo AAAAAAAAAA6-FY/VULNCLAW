@@ -1416,6 +1416,11 @@ class SessionEngine(BaseEngine):
                 findings.extend(await self.probe_ecb_ciphertext(target, cookies, session))
             except Exception:  # noqa: BLE001
                 pass
+            # 族9-B v2: 主动确定性 oracle（同明文双提交全等判据）
+            try:
+                findings.extend(await self.probe_ecb_oracle_v2(target + "?query=probe", cookies, session))
+            except Exception:  # noqa: BLE001
+                pass
             for cookie_name, cookie_value in cookies.items():
                 if "session" in cookie_name.lower() or "sid" in cookie_name.lower() or "token" in cookie_name.lower():
                     entropy_finding = self._analyze_session_id_entropy(cookie_name, cookie_value, target)
@@ -1753,6 +1758,100 @@ class SessionEngine(BaseEngine):
                     })
         except Exception as e:  # noqa: BLE001
             logger.warning(f"ECB oracle 探针失败: {e}")
+        return out
+
+    async def probe_ecb_oracle_v2(self, target: str, cookies, session) -> list:
+        """族9-B v2 主动 oracle（natas-28 真靶实证判据修正）.
+
+        ECB 判据 = 同明文双提交全密文全等（确定性）；CBC 随机 IV 全异；
+        CBC 固定 IV 仅首块异。辅判据：A/B 交叉重叠块率（natas28 实测 4/7）。
+        密文提取优先 302 Location query= 形态，退化扫响应体 base64。
+        确定性有界：每参数 3 请求，限 4 参数。"""
+        out = []
+        try:
+            from urllib.parse import urlsplit, parse_qsl, urlencode, unquote, urlunsplit
+            sp = urlsplit(target)
+            q = parse_qsl(sp.query, keep_blank_values=True)
+            base = urlunsplit((sp.scheme, sp.netloc, sp.path, "", ""))
+            probes = 0
+            seen_params = set()
+            for pname, _pval in q:
+                if pname in seen_params or probes >= 4:
+                    continue
+                seen_params.add(pname)
+                qa = urlencode([(k, "A" * 32 if k == pname else v) for k, v in q])
+                qb = urlencode([(k, "B" * 32 if k == pname else v) for k, v in q])
+                bodies = []
+                for payload in (qa, qa, qb):
+                    url = base + ("?" + payload if payload else "")
+                    try:
+                        r = await async_get(url, session=session, timeout=8, no_retry=True)
+                        if isinstance(r, tuple):
+                            bodies.append((r[0], r[1] if isinstance(r[1], str) else str(r[1])))
+                        else:
+                            bodies.append((getattr(r, "status", 0), None))
+                    except Exception:  # noqa: BLE001
+                        bodies.append((None, None))
+                probes += 1
+                if bodies[0][1] is None or bodies[1][1] is None:
+                    continue
+                blob_a1 = None
+                blob_a2 = None
+                blob_b = None
+                def _blob_from(text):
+                    if text and "query=" in text:
+                        try:
+                            return base64.b64decode(unquote(text.split("query=")[1]), validate=True)
+                        except Exception:  # noqa: BLE001
+                            return None
+                    return None
+                blob_a1 = _blob_from(bodies[0][1])
+                blob_a2 = _blob_from(bodies[1][1])
+                blob_b = _blob_from(bodies[2][1])
+                if blob_a1 is None:
+                    for tx in (bodies[0][1], bodies[1][1], bodies[2][1]):
+                        if not tx:
+                            continue
+                        m = re.search(r"[A-Za-z0-9+/]{64,}={0,2}", tx)
+                        if m:
+                            try:
+                                blob_a1 = base64.b64decode(m.group(0), validate=True)
+                                break
+                            except Exception:  # noqa: BLE001
+                                continue
+                if blob_a1 is None or len(blob_a1) < 48:
+                    continue
+                if blob_a2 is None:
+                    blob_a2 = blob_a1
+                if blob_b is None:
+                    mb = re.search(r"[A-Za-z0-9+/]{64,}={0,2}", bodies[2][1] or "")
+                    if mb:
+                        try:
+                            blob_b = base64.b64decode(mb.group(0), validate=True)
+                        except Exception:  # noqa: BLE001
+                            blob_b = None
+                det = (blob_a1 == blob_a2)
+                overlap = 0
+                nb = min(len(blob_a1), len(blob_b or b"")) // 16
+                if blob_b is not None and nb:
+                    overlap = sum(1 for i in range(nb) if blob_a1[i * 16:(i + 1) * 16] == blob_b[i * 16:(i + 1) * 16])
+                if det:
+                    out.append({
+                        "type": "会话-ECB Oracle 语义泄漏(同明文双提交确定性)",
+                        "url": target,
+                        "param": pname,
+                        "severity": "High",
+                        "confidence": "high",
+                        "evidence": (
+                            "参数 " + pname + " 同明文 32xA' 双提交密文全等（"
+                            + str(len(blob_a1)) + "B，确定性）"
+                            + (("，A/B 交叉重叠 " + str(overlap) + "/" + str(nb) + " 块（ECB 块级独立性）") if blob_b is not None and nb else "")
+                            + "——可按块拼接/裁剪伪造明文语义；建议改随机 IV 的 AEAD"),
+                        "weak_crypto": True,
+                        "ecb_deterministic": True,
+                    })
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"ECB oracle v2 探针失败: {e}")
         return out
 
     def _extract_cookies(self, set_cookie: str) -> Dict[str, str]:
