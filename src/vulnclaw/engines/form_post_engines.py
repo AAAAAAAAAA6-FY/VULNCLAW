@@ -208,8 +208,23 @@ async def _harvest_form_pages(target, pages, session, limit=6, depth_hosts=2):
     return merged[:limit]
 
 
+def _fp_quantize_deadline(value):
+    """Quantize a deadline to the next 100ms bucket (template parity)."""
+    if value is None:
+        return None
+    return (float(value) // 0.1 + 1.0) * 0.1
+
+
 class FormPostEngine(BaseEngine):
     """Replay observed form fields with POST probes (conservative, fail-closed)."""
+
+    # 2026-12-13 (R14-G FormPost deadline determinism): deterministic attempt
+    # cap replaces bare wall-clock cutoffs (_time.monotonic() >= deadline),
+    # whose cutoffs drifted across runs with bundle semaphore wait and QPS
+    # throttling. Cap mirrors the EL/LDAP budget key; wall-clock stays only
+    # as fallback, quantized to 100ms buckets so identical inputs yield
+    # identical cutoffs.
+    # (deterministic attempt cap is computed per scan() call -- template parity)
 
     name = "form_post_probe"
     description = "表单 POST 回放探测（SQL 指纹 / 空响应中断 / 认证行为差 / marker 反射）"
@@ -260,6 +275,15 @@ class FormPostEngine(BaseEngine):
         pages = sorted(pages, key=lambda p: 0 if any(h in p.lower() for h in _AUTH_PAGE_HINTS) else 1)
         weak_index: Dict[tuple, Dict] = {}
 
+        # 2026-12-13 (R14-G FormPost deadline determinism): per-call cap read
+        # (template parity with EL/LDAP check()).
+        _attempt_cap = max(0, int(getattr(settings, "el_max_payload_attempts", 0) or 0))
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+
+        _field_i = -1
         _hit_hard = False
         for page in pages:
             # A confirmed auth bypass is a complete result for this engine: keep
@@ -352,12 +376,20 @@ class FormPostEngine(BaseEngine):
             if has_password:
                 probe_order = tuple(sorted(_PROBES, key=lambda kv: 0 if 'auth_bypass' in kv[0] else 1))
             for field in page_fields:
-                if deadline is not None and _time.monotonic() >= float(deadline):
+                if (_attempt_cap <= 0 and deadline is not None
+                        and _time.monotonic() >= _fp_quantize_deadline(deadline)):
                     return findings
                 for probe_kind, probe_val in probe_order:
                     # 2026-11-17: probe-level deadline gate (bundle gives
                     # only 90s/engine; one probe cycle can take 3 requests).
-                    if deadline is not None and _time.monotonic() >= float(deadline):
+                    # 2026-12-13 (R14-G): deterministic attempt cap primary;
+                    # quantized wall-clock fallback-only (cap>0).
+                    _field_i += 1
+                    if _attempt_cap > 0 and _field_i >= _attempt_cap:
+                        logger.debug("🧪 [FormPost] probe budget exhausted deterministically (field=%s): %d/%d probes attempted" % (field, _field_i, _attempt_cap))
+                        return findings
+                    if (_attempt_cap <= 0 and deadline is not None
+                            and _time.monotonic() >= _fp_quantize_deadline(deadline)):
                         return findings
                     marker = "fpp" + _secrets.token_hex(5)
                     body_val = probe_val.replace("probeval", marker)
@@ -401,7 +433,8 @@ class FormPostEngine(BaseEngine):
                             self._emit_deduped(findings, weak_index, self._finding(
                                 action, field, probe_kind,
                                 "empty on injection but benign value renders %dB -> query interrupted" % len(base_text),
-                                status, "form_post_empty_body"), action)
+                                status, "form_post_empty_body",
+                                budget_criterion=_budget_criterion), action)
                             break
                         continue
 
@@ -427,7 +460,8 @@ class FormPostEngine(BaseEngine):
                             self._emit_deduped(findings, weak_index, self._finding(
                                 action, field, probe_kind, ev, status, "form_post_auth_swing",
                                 evidence=ev, confidence="high",
-                                engine_confidence="高", exploited=True, auth_bypass=True),
+                                engine_confidence="高", exploited=True, auth_bypass=True,
+                                budget_criterion=_budget_criterion),
                                 action, strong=True)
                             logger.info("🧪 [FormPost] 认证绕过命中: %s field=%s title %r -> %r"
                                         % (action, field, title_cmp, title_after))
@@ -516,7 +550,8 @@ class FormPostEngine(BaseEngine):
                  confidence: str = "low",
                  engine_confidence: str = "中",
                  exploited: bool = False,
-                 auth_bypass: bool = False) -> Dict:
+                 auth_bypass: bool = False,
+                 budget_criterion: Optional[str] = None) -> Dict:
         if reason == "form_post_auth_swing" and auth_bypass:
             # 2026-11-17: proven logged-in state (title swing + logout link)
             # must NOT carry 疑似 -- that label routes the row into
@@ -547,6 +582,8 @@ class FormPostEngine(BaseEngine):
             "status_code": status,
             "recommendation": "对 POST 表单参数做参数化查询/输出编码复核",
         }
+        if budget_criterion:
+            out["form_post_budget_criterion"] = budget_criterion
         if exploited:
             # Proven state change is a hard-proof signal: it survives both the
             # dedupe merge and the final review gate (unbacked High rows are
@@ -591,10 +628,24 @@ class FormStoredXSSEngine(BaseEngine):
         except Exception:  # noqa: BLE001 - discovery is an enhancement only
             pass
         deadline = kwargs.get("deadline")
+        # 2026-12-13 (R14-G StoredXSS deadline determinism): deterministic
+        # attempt cap is the primary budget; quantized wall-clock is
+        # fallback-only (cap>0). Criterion recorded on each finding.
+        _attempt_cap = max(0, int(getattr(settings, "el_max_payload_attempts", 0) or 0))
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
 
         logger.info("🧪 [StoredXSS] 开始: pages=%d fields=%d list=%s" % (len(pages), len(kwargs.get("form_fields") or []), [str(p)[:60] for p in pages]))
+        _page_i = -1
         for page in pages:
-            if deadline is not None and _time.monotonic() >= float(deadline):
+            _page_i += 1
+            if _attempt_cap > 0 and _page_i >= _attempt_cap:
+                logger.debug("🧪 [StoredXSS] budget exhausted deterministically: %d/%d pages attempted" % (_page_i, _attempt_cap))
+                return findings
+            if (_attempt_cap <= 0 and deadline is not None
+                    and _time.monotonic() >= _fp_quantize_deadline(deadline)):
                 return findings
             base = await _fetch_page(page, session)
             if not base or base[0] != 200:
@@ -652,6 +703,7 @@ class FormStoredXSSEngine(BaseEngine):
                         "needs_manual": True,
                         "evidence": ("POST 回写 marker %s 后重取页面，payload 原样出现（未转义）"
                                      "→ 持久化 XSS 实锤（重取 %dB）" % (marker, len(after))),
+                        "form_post_budget_criterion": _budget_criterion,
                         "method": "form_stored_xss_replay",
                         # Hard proof: the marker was written and re-read RAW. Without these
                         # flags the final收敛 gate treats the row as "unproven", downgrades

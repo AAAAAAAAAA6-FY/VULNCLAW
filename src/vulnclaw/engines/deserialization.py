@@ -40,6 +40,22 @@ from vulnclaw.core.utils import async_get, build_attack_url
 from vulnclaw.engines.base import BaseEngine, is_likely_reflection
 import time  # 2026-11-16: monotonic deadline checks for lossless early-exit
 
+# 2026-12-13 (R14-G Deserialization deadline determinism): deterministic attempt
+# cap replaces bare wall-clock cutoffs (time.monotonic() >= deadline), whose
+# cutoffs drifted across runs with bundle semaphore wait and QPS throttling.
+# Cap mirrors the EL/LDAP budget key; wall-clock stays only as fallback,
+# quantized to 100ms buckets so identical inputs yield identical cutoffs.
+def _deser_attempt_cap() -> int:
+    """Deterministic payload cap, read per call (template parity: patchable)."""
+    return max(0, int(settings.el_max_payload_attempts or 0))
+
+
+def _deser_quantize_deadline(value):
+    """Quantize a deadline to the next 100ms bucket (template parity)."""
+    if value is None:
+        return None
+    return (float(value) // 0.1 + 1.0) * 0.1
+
 
 class DeserializationEngine(BaseEngine):
     """反序列化漏洞检测（CWE-502）：Java / PHP / Python 反序列化特征检测
@@ -393,13 +409,28 @@ class DeserializationEngine(BaseEngine):
         if params:
             from vulnclaw.core.scanner import safe_request
             payloads = self._select_payloads(stacks)
+            payload_i = -1
             for param, values in params.items():
                 if not values:
                     continue
                 for payload, desc, tech in payloads:
                     # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+                    _attempt_cap = _deser_attempt_cap()
                     _deadline = kwargs.get('deadline')
-                    if _deadline is not None and time.monotonic() >= float(_deadline):
+                    _deadline_quant = _deser_quantize_deadline(_deadline)
+                    _budget_criterion = (
+                        f"attempt_cap[{_attempt_cap}]"
+                        if _attempt_cap > 0 else "deadline_quantized_100ms"
+                    )
+                    payload_i += 1
+                    if _attempt_cap > 0 and payload_i >= _attempt_cap:
+                        logger.debug("[Deserialization] budget exhausted deterministically "
+                                     f"(param={param}): {payload_i}/{_attempt_cap} payloads attempted")
+                        break
+                    if (_attempt_cap <= 0 and _deadline_quant is not None
+                            and time.monotonic() >= _deadline_quant):
+                        logger.debug("[Deserialization] wall-clock budget exhausted "
+                                     "(100ms-quantized, param=%s)" % param)
                         break
                     try:
                         test_url = build_attack_url(target, param, payload, parsed.query)
@@ -421,6 +452,7 @@ class DeserializationEngine(BaseEngine):
                                 'engine_confidence': '高',
                                 'evidence': f'参数 {param} 注入 {desc} 后出现 {tech} 反序列化错误回显',
                                 'method': 'deserialization',
+                                'deser_budget_criterion': _budget_criterion,
                             }
                             confirmed = await self._verify_harmless_gadget(
                                 target, param, parsed.query, tech, session
@@ -471,10 +503,27 @@ class DeserializationEngine(BaseEngine):
                 'method': 'deserialization',
             }
         from vulnclaw.core.scanner import safe_request
+        # 2026-12-13 (R14-G): deterministic attempt cap is the primary budget;
+        # quantized wall-clock is fallback-only (cap>0).
+        _attempt_cap = _deser_attempt_cap()
+        _deadline = kwargs.get('deadline')
+        _deadline_quant = _deser_quantize_deadline(_deadline)
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+        _cap_i = -1
         for payload, desc, tech in self._select_payloads(stacks):
             # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
-            _deadline = kwargs.get('deadline')
-            if _deadline is not None and time.monotonic() >= float(_deadline):
+            _cap_i += 1
+            if _attempt_cap > 0 and _cap_i >= _attempt_cap:
+                logger.debug("[Deserialization] budget exhausted deterministically "
+                             f"(param={param}): {_cap_i}/{_attempt_cap} payloads attempted")
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                logger.debug("[Deserialization] wall-clock budget exhausted "
+                             "(100ms-quantized, param=%s)" % param)
                 break
             try:
                 test_url = build_attack_url(url, param, payload, parsed_query)
@@ -498,6 +547,7 @@ class DeserializationEngine(BaseEngine):
                         'confidence': 'high',
                         'evidence': f'参数 {param} 注入 {desc} 后出现 {tech} 反序列化错误回显',
                         'method': 'deserialization',
+                        'deser_budget_criterion': _budget_criterion,
                     }
             except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"[Deserialization] check 失败: {e}")
@@ -511,7 +561,7 @@ class DeserializationEngine(BaseEngine):
         #     注入后响应整体不同且未回显载荷 ⇒ Cookie 位反序列化确认。
         #   · Cookie 值同时给 raw 与 base64 两种形态（服务端解码行为未知，双探有界）。
         _normal_text = str(normal_resp[1] if normal_resp else "")
-        if _deadline is None or time.monotonic() < float(_deadline or 0):
+        if _deadline is None or time.monotonic() < _deser_quantize_deadline(_deadline):
             try:
                 if re.search(r"(?i)pickle\s*server|pickle\s*session|deserializ", _normal_text):
                     import base64 as _b64
@@ -554,6 +604,7 @@ class DeserializationEngine(BaseEngine):
                                     f'（探测 URL={_test_url[:120]}）'
                                 ),
                                 'method': 'deserialization',
+                                'deser_budget_criterion': _budget_criterion,
                                 'cookie_vector': True,
                             }
             except Exception as _ce:  # noqa: BLE001 - Cookie 向量失败不影响主流程
