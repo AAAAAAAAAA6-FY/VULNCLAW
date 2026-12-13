@@ -140,3 +140,64 @@ class UAGateEngine(BaseEngine):
             return None
         except Exception:  # noqa: BLE001 - 引擎级失败隔离
             return None
+
+    async def scan(self, target: str, session, **kwargs) -> List[Dict]:
+        """目标级入口（GT 直连派发的 run_engine(scan) 路径）。
+
+        2026-12-14 R16：ua_gate 升 _GT_DIRECT_GLOBAL_ENGINES 后，全局任务
+        无 param，run_engine 走 scan 分支；仅实现 check 的引擎会命中
+        "无可用入口" ValueError 静默失败（picobrowser 复验实测）。本方法
+        补齐目标级差分：候选端点 = kwargs 侦察页 + 根路径，逐端点跑
+        与 check 相同的 _decide 判据。
+        """
+        findings: List[Dict] = []
+        candidates: List[str] = []
+        for key in ("form_pages", "endpoints"):
+            raw = kwargs.get(key) or []
+            if isinstance(raw, list):
+                candidates.extend(p for p in raw if isinstance(p, str) and p.startswith(("http://", "https://")))
+        candidates.insert(0, target)
+        candidates = list(dict.fromkeys(candidates))[:8]
+        try:
+            from vulnclaw.core.logger import logger as _log
+            _log.info("🧪 [UAGate] 入口: candidates=%d kwargs=%s" % (len(candidates), sorted(kwargs.keys())))
+        except Exception:  # noqa: BLE001 - 日志失败不影响探测
+            pass
+        for url in candidates:
+            try:
+                base = await async_get(url, session=session, timeout=8)
+                if not isinstance(base, tuple) or len(base) < 2:
+                    continue
+                baseline = (base[0], base[1] if isinstance(base[1], str) else "")
+                for ua_label, ua_value in UA_VARIANTS[:_MAX_VARIANTS]:
+                    try:
+                        resp = await async_get(url, session=session, headers={"User-Agent": ua_value}, timeout=8)
+                    except Exception:  # noqa: BLE001 - 单变体失败不影响其余变体
+                        continue
+                    if not isinstance(resp, tuple) or len(resp) < 2:
+                        continue
+                    hit = _decide(baseline, (resp[0], resp[1] if isinstance(resp[1], str) else ""))
+                    if hit:
+                        findings.append({
+                            "url": url,
+                            "type": "User-Agent 门禁差异",
+                            "severity": "Medium",
+                            "engine_confidence": "中",
+                            "evidence": (
+                                f"切换 User-Agent（{ua_label}）后响应跃迁 "
+                                f"({hit['signal']}): 基线 HTTP {hit['baseline']} → "
+                                f"特权 UA HTTP {hit['variant']}，"
+                                f"服务端以 UA 作为访问控制依据: {url}"
+                            ),
+                            "ua_label": ua_label,
+                            "ua_signal": hit["signal"],
+                        })
+                        break
+            except Exception:  # noqa: BLE001 - 单端点失败不影响其余端点
+                continue
+        try:
+            from vulnclaw.core.logger import logger
+            logger.info("🧪 [UAGate] 完成: findings=%d urls=%d" % (len(findings), len(candidates)))
+        except Exception:  # noqa: BLE001 - 日志失败不影响结果
+            pass
+        return findings

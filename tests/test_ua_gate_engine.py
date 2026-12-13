@@ -186,3 +186,43 @@ def test_engine_registered():
     from vulnclaw.engines import ENGINE_REGISTRY
     assert "ua_gate" in ENGINE_REGISTRY
     assert ENGINE_REGISTRY["ua_gate"] is UAGateEngine
+
+
+# ---------------------------------------------------------------------
+# scan()（目标级入口，2026-12-14 R16：GT 直连派发 run_engine(scan) 路径）
+# ---------------------------------------------------------------------
+
+
+def test_scan_hits_flag_via_privileged_ua(monkeypatch):
+    eng = UAGateEngine()
+    mapping = {
+        "picobrowser": (200, "picoCTF{5930e923a58cdd60}", {}),
+        "googlebot": (403, "denied", {}),
+        "bingbot": (403, "denied", {}),
+    }
+    _patch_async_get_by_ua(monkeypatch, mapping, default=(200, "public landing", {}))
+    out = _run(eng.scan("http://target/", _FakeSession()))
+    assert len(out) == 1
+    assert out[0]["type"] == "User-Agent 门禁差异"
+    assert out[0]["ua_signal"] == "flag_token"
+    assert out[0]["severity"] == "Medium"
+
+
+def test_scan_caps_candidates(monkeypatch):
+    eng = UAGateEngine()
+    seen = _patch_async_get_by_ua(monkeypatch, {}, default=(200, "same", {}))
+    pages = [f"http://target/p{i}" for i in range(20)]
+    _run(eng.scan("http://target/", _FakeSession(), form_pages=pages))
+    # 候选去重后上限 8 ⇒ 每候选 1 基线 + 3 变体 = 32 次。
+    assert len(seen) <= 8 * (1 + ug._MAX_VARIANTS)
+
+
+def test_scan_tolerates_endpoint_failure(monkeypatch):
+    eng = UAGateEngine()
+
+    async def _boom(url, session=None, headers=None, timeout=None, **kwargs):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(ug, "async_get", _boom)
+    out = _run(eng.scan("http://target/", _FakeSession(), endpoints=["http://target/x"]))
+    assert out == []
