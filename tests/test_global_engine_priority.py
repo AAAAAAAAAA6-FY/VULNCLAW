@@ -39,6 +39,13 @@ def test_direct_gt_engines_contains_leak_family():
     assert "info_leak" in _GT_DIRECT_GLOBAL_ENGINES
 
 
+def test_direct_gt_engines_contains_ua_gate():
+    """2026-12-14 R16: ua_gate 在 pico-picobrowser 实测被参数级洪泛饿死
+    （1501s 墙钟内 660 次 pick 全是 priority-8 参数任务，ua_gate 兜底入池
+    priority=6 ⇒ 0 次派发）⇒ 与 form_post_probe 同判据升 GT 直连档。"""
+    assert "ua_gate" in _GT_DIRECT_GLOBAL_ENGINES
+
+
 def test_priority_constants_ordering():
     """全仓阶梯必须严格单调：默认 6 < 参数最高档 10 < 兜底 11 < GT 直连 12。
 
@@ -81,6 +88,7 @@ def test_default_stays_at_original_six():
     "backup_file_leak",
     "shiro_rememberme",
     "info_leak",
+    "ua_gate",
 ])
 def test_direct_gt_engines_get_top_priority(engine):
     assert _global_engine_priority(engine) == _GLOBAL_ENGINE_PRIORITY_DIRECT_GT
@@ -112,7 +120,7 @@ def test_gt_direct_engines_outrank_param_tasks():
     GT 直连引擎必须 >= 10（不低于 sqli）—— 否则又会重演"38 条 SCA GT
     随 46 个目标级任务一起饿死队尾"。
     """
-    for engine in ("js_library_cve", "dependency_manifest", "backup_file_leak"):
+    for engine in ("js_library_cve", "dependency_manifest", "backup_file_leak", "ua_gate"):
         assert _global_engine_priority(engine) > 10
         assert _global_engine_priority(engine) > _COVERAGE_FALLBACK_PRIORITY
 

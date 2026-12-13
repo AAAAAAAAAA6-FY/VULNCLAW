@@ -339,6 +339,11 @@ _GT_DIRECT_GLOBAL_ENGINES = frozenset({
     # fast-profile window (fast4/fast5 picked them only in the final minutes).
     "form_post_probe",
     "form_stored_xss",
+    # 2026-12-14 R16: ua_gate (UA gate-differential engine) rescued into the
+    # global pool at default priority 6 was starved by the param-task flood
+    # (pico-picobrowser bench: 660 picks all priority-8, 0 ua_gate picks in
+    # 1501s wall). Same starvation pattern form_post_probe fixed on 2026-11-17.
+    "ua_gate",
 })
 # 12 rather than 10: must strictly be higher than _COVERAGE_FALLBACK_PRIORITY(11). Otherwise, the 20 zero GT value engines will be
 _GLOBAL_ENGINE_PRIORITY_DIRECT_GT = 12
