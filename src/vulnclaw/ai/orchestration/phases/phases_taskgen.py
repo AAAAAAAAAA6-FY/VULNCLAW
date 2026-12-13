@@ -3658,6 +3658,13 @@ async def _generate_tasks(self):
                         logger.debug(
                             "   [无参端点·响应自述] %s ⇒ 派 %s(param=%s)",
                             _etarget, _bp[0], _bp[1])
+                # Allowlist second-pass (2026-12-14): the no-param hint helpers treat an empty
+                # pool dict as "no filtering"; when the profile whitelist intersects the pool to
+                # nothing, hint pairs must still be clamped to the whitelist (guard:
+                # tests/test_engine_allowlist_empty_guard.py).
+                if _prof_allow is not None:
+                    _hint_pairs = [_hp for _hp in _hint_pairs if _hp[0] in _prof_allow]
+                    _body_pairs = [_bp for _bp in _body_pairs if _bp[0] in _prof_allow]
                 for _npe, _npp in _hint_pairs:
                     if _npp is None:
                         await self.task_queue.add_task({

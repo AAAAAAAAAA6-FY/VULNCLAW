@@ -317,3 +317,183 @@ async def test_protocol_fuzz_deep_positive(monkeypatch):
         "protocol_fuzz",
         ["变异字段=", "载荷", "基线响应"],
     )
+
+
+# ---------------------------------------------------------------- ④ 扩展分支（R16 追加）
+@pytest.mark.asyncio
+async def test_ot_probe_enip_deep_positive(monkeypatch):
+    """OTProbeEngine：EtherNet/IP ListIdentity（0x0063/status=0）⇒ ot_exposed_enip。
+
+    真实链路：scan() → 授权闸门（authorities 显式命中）→ _send()（打桩）
+    → _enip_verdict() → _finding()。
+    """
+    import vulnclaw.engines.ot_probe_engine as ot
+    from vulnclaw.engines.ot_probe_engine import OTProbeEngine
+
+    _disable_ai_switches(monkeypatch)
+
+    sent = []
+
+    async def _fake_send(payload, host, port, transport):
+        sent.append({"payload": bytes(payload), "host": host, "port": port, "transport": transport})
+        # 合法 ListIdentity 回复：命令 0x0063 + length + session + status=0 + 16 字节身份体
+        body = b"A" * 16
+        return struct.pack("<HHII", 0x0063, len(body), 0x00000000, 0) + body, ""
+
+    orig_send = ot.OTProbeEngine._send
+    ot.OTProbeEngine._send = staticmethod(_fake_send)
+    try:
+        findings = await OTProbeEngine().scan(
+            "plc.example.com",
+            None,
+            authorities=["plc.example.com"],
+            protocols=["enip"],
+        )
+    finally:
+        ot.OTProbeEngine._send = staticmethod(orig_send)
+
+    assert findings, "ENIP ListIdentity 回包未产出 finding"
+    finding = findings[0]
+    assert finding.get("url") == "enip://plc.example.com:44818/", finding
+    assert finding.get("type") == "ot_exposed_enip", finding
+    assert finding.get("severity") == "Medium", finding
+    assert finding.get("protocol") == "enip", finding
+    assert finding.get("port") == 44818, finding
+    assert finding.get("function_code") == "0x0063", finding
+
+    assert sent, "授权通过后却没有发出任何探测报文"
+    assert sent[0]["port"] == 44818, sent
+
+    evidence = str(finding.get("evidence") or "")
+    payload = sent[0]["payload"].hex()
+    assert evidence.strip(), finding
+    assert payload.strip(), sent
+
+    view = dict(finding)
+    view["payload"] = payload
+    _deep_positive(
+        view,
+        "ot_exposed_enip",
+        ["ListIdentity 回复", "探测报文 sha256[:16]="],
+    )
+
+
+@pytest.mark.asyncio
+async def test_protocol_fuzz_connection_error_deep_positive(monkeypatch):
+    """ProtocolFuzzEngine：传输层 send 抛异常 ⇒ connection_error（Medium）。
+
+    真实链路：scan() → 闸门全开 → _fuzz_one_protocol()（_open_transport 打桩，
+    send 首包即抛）→ 异常被引擎归类为 connection_error → finding。
+    """
+    import vulnclaw.engines.protocol_fuzz_engine as pf
+    from vulnclaw.engines.protocol_fuzz_engine import ProtocolFuzzEngine
+
+    _disable_ai_switches(monkeypatch)
+    monkeypatch.setattr(pf, "_load_boofuzz", lambda: (None, "offline stub: boofuzz 未安装"))
+
+    class _BrokenTarget:
+        def __init__(self):
+            self.calls = 0
+
+        def send(self, data):
+            self.calls += 1
+            if self.calls == 1:
+                return b"\x00\x00"  # 基线报文有响应
+            raise ConnectionResetError("stub: reset by peer")  # 畸形请求被异常打断
+
+        def close(self):
+            return None
+
+        def disconnect(self):
+            return None
+
+    def _fake_open_transport(boofuzz, host, port, transport, timeout):
+        return _BrokenTarget(), "offline stub"
+
+    monkeypatch.setattr(pf, "_open_transport", _fake_open_transport)
+
+    findings = await ProtocolFuzzEngine().scan(
+        "dns.example.com",
+        None,
+        fuzz_enabled=True,
+        fuzz_allowlist=["dns.example.com"],
+        fuzz_protocols=["dns"],
+        max_requests=2,
+        fuzz_timeout=1.0,
+    )
+
+    assert findings, "send 抛异常时未产出 connection_error finding"
+    finding = findings[0]
+    assert finding.get("url") == "dns://dns.example.com:53/", finding
+    assert finding.get("type") == "protocol_fuzz_connection_error", finding
+    assert finding.get("fuzz_outcome") == "error", finding
+    assert finding.get("severity") == "Medium", finding
+    assert finding.get("fuzz_baseline_responded") is True, finding
+    assert finding.get("fuzz_error"), finding
+
+    evidence = str(finding.get("evidence") or "")
+    payload = str(finding.get("fuzz_payload_preview") or "")
+    assert evidence.strip(), finding
+    assert payload.strip(), finding
+
+    view = dict(finding)
+    view["payload"] = payload
+    # connection_error 分支的 evidence 由引擎拼装；按审计口径做显式双断言：
+    assert evidence and "连接" in evidence, evidence
+    _deep_positive(view, "protocol_fuzz", ["连接", "疑似解析崩溃"])
+
+
+@pytest.mark.asyncio
+async def test_redis_unauth_negative_wrong_pong(monkeypatch):
+    """RedisUnauthEngine 负控：首行响应非 +PONG ⇒ 不产出 redis_unauthorized_access。
+
+    真实链路：scan() → 授权闸门 → _probe()（asyncio 影子打桩回 -ERR）
+    → 判据不满足 → findings == []。
+    """
+    import asyncio as real_asyncio
+
+    import vulnclaw.engines.redis_probe_engine as rp
+    from vulnclaw.engines.redis_probe_engine import RedisUnauthEngine
+
+    _disable_ai_switches(monkeypatch)
+
+    class _FakeReader:
+        def __init__(self, queue):
+            self._queue = list(queue)
+
+        async def readline(self):
+            if self._queue:
+                return self._queue.pop(0)
+            return b""
+
+    writer_sent = []
+
+    class _FakeWriter:
+        def write(self, data):
+            writer_sent.append(bytes(data))
+
+        async def drain(self):
+            return None
+
+        async def wait_closed(self):
+            return None
+
+        def close(self):
+            return None
+
+    class _FakeAsyncio:
+        @staticmethod
+        async def open_connection(host, port, **kwargs):
+            return _FakeReader([b"-ERR unknown command\r\n"]), _FakeWriter()
+
+        @staticmethod
+        async def wait_for(coro, timeout):
+            return await coro
+
+    monkeypatch.setattr(rp, "asyncio", _FakeAsyncio)
+
+    finding = await RedisUnauthEngine()._probe("cache.example.com", 6379)
+    assert finding is None, "非 +PONG 响应不应产出未授权 finding"
+    # 判据不满足 ⇒ 引擎在 PING 后不应继续发 INFO/DBSIZE（只发了一个 PING）
+    assert len(writer_sent) == 1, writer_sent
+
