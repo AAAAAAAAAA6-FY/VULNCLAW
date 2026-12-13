@@ -12,11 +12,11 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**659** 个
-- 测试函数：**9014** 个
-- 引擎总数：**104** ｜ 有测试提及（AST 口径）：**104** ｜ **未被提及：0**
+- 测试文件：**660** 个
+- 测试函数：**9040** 个
+- 引擎总数：**105** ｜ 有测试提及（AST 口径）：**105** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**104** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
-- 深度缺口（严格口径）：**0** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
+- 深度缺口（严格口径）：**1** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
 
 ## 关键模块覆盖
 
@@ -217,6 +217,7 @@
 | test_set_cookie_parse_guard.py | 17 |
 | test_stored_track_regression.py | 17 |
 | test_subprocess_cleanup.py | 17 |
+| test_ua_gate_engine.py | 17 |
 | test_upload_status_guard.py | 17 |
 | test_vulnspec_four_specs.py | 17 |
 | test_xss_reflection_strict.py | 17 |
@@ -260,6 +261,7 @@
 | test_cvss.py | 14 |
 | test_dataset_metrics.py | 14 |
 | test_differential_anchor_injection.py | 14 |
+| test_engine_deep_gap_f.py | 14 |
 | test_injection_budget.py | 14 |
 | test_ledger_reconcile.py | 14 |
 | test_metamorphic_findings.py | 14 |
@@ -441,7 +443,6 @@
 | test_defect_i_payload_none_cap.py | 8 |
 | test_dns_rebinding.py | 8 |
 | test_engine_deep_gap_b.py | 8 |
-| test_engine_deep_gap_f.py | 8 |
 | test_engine_emitter_guard.py | 8 |
 | test_experiment_loop_e2e.py | 8 |
 | test_hang_risk_guard.py | 8 |
@@ -529,6 +530,7 @@
 | test_dom_xss_static_signal.py | 6 |
 | test_e32_diff_cli.py | 6 |
 | test_endpoint_param_chain.py | 6 |
+| test_engine_deep_gap_a.py | 6 |
 | test_eval_infra_p210.py | 6 |
 | test_evidence_source_contract.py | 6 |
 | test_execution_depth_marking.py | 6 |
@@ -668,7 +670,6 @@
 | test_endpoint_param_chain_real_taskgen.py | 3 |
 | test_engine_count_snapshot_guard.py | 3 |
 | test_engine_deadline_determinism_h.py | 3 |
-| test_engine_deep_gap_a.py | 3 |
 | test_experiment_loop_real_data.py | 3 |
 | test_graphql_endpoint_audit.py | 3 |
 | test_info_leak_rootpage.py | 3 |
@@ -711,7 +712,7 @@
 | test_engine_fixtures.py | 1 |
 | test_mark_fp_e2e.py | 1 |
 
-## 深度缺口引擎名单（严格口径：0 个引擎缺 deep 行为级测试）
+## 深度缺口引擎名单（严格口径：1 个引擎缺 deep 行为级测试）
 
 > DEPTH 总数只回答「有多少」，本表回答「缺哪些」（audit-test ①-1：此前该维度
 > 只报数字不出名单 ⇒ 缺口不可执行）。判据与 DEPTH 同源：引擎类名未被名含
@@ -720,6 +721,7 @@
 
 | 引擎名 | 文件 | 类 | Top候选 |
 |---|---|---|---|
+| `ua_gate` | ua_gate_engine.py | UAGateEngine |  |
 
 ## 引擎测试 gap（0 个从未被测试提及）
 

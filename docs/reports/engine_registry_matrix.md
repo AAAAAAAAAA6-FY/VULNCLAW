@@ -4,17 +4,18 @@
 > 三方：A 引擎类定义（`engines/*.py`）｜ B 导出（`engines/__init__.py`）｜ C 任务池（`phases_taskgen.py`）。
 > 注意：这里是静态注册矩阵；继承得到的名称、模块常量名称或动态注册可能不在 静态表中。运行时实际发现/实例化数量以扫描报告的 `engine_inventory` 为准。
 
-引擎总数：**104**
+引擎总数：**105**
 
 | 状态 | 数量 | 含义 |
 |---|---|---|
 | OK（已接入注册/调度链路） | 104 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
-| 两处均缺（需确认是否跑得到） | 0 | 既未导出也未入任何池（连 `_known_unscheduled` 都没声明）→**扫描时根本跑不到** |
+| 两处均缺（需确认是否跑得到） | 1 | 既未导出也未入任何池（连 `_known_unscheduled` 都没声明）→**扫描时根本跑不到** |
 
 ## 明细
 
 | 引擎名 | 文件 | 类 | 在 __init__ | 在 __all__ | 在任务池 | 已声明未调度 | 状态 |
 |---|---|---|---|---|---|---|---|
+| `ua_gate` | ua_gate_engine.py | UAGateEngine | 否 | 否 | 否 | 否 | 两处均缺（需确认是否跑得到） |
 | `ad_enum` | ad_enum_engine.py | ADEnumEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `admin_console_exposure` | framework_zero_day_engines_2.py | AdminConsoleExposureEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `api_security` | api_security_engines.py | APISecurityEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |

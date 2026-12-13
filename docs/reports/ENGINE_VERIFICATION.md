@@ -6,13 +6,13 @@
 
 | 指标 | 值 |
 |---|---|
-| 静态 *Engine 类数（含子目录） | 106 |
-| 运行时引擎数（加载面） | 104 |
+| 静态 *Engine 类数（含子目录） | 107 |
+| 运行时引擎数（加载面） | 105 |
 | 已验证（fixture+测试引用）（confirmed） | 87 |
-| 已测试（专项单测，无 fixture）（tested_no_fixture） | 17 |
+| 已测试（专项单测，无 fixture）（tested_no_fixture） | 18 |
 | 仅 benchmark 声明（mapped_only） | 0 |
 | 未验证（untested） | 0 |
-| 覆盖率（confirmed+tested_no_fixture）/（104−unmapped） | 104/104 = 100.0% |
+| 覆盖率（confirmed+tested_no_fixture）/（105−unmapped） | 105/105 = 100.0% |
 
 ## 引擎逐条状态
 
@@ -122,6 +122,7 @@
 | schema_fuzz | SchemaFuzzEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_deadfix_p23.py, test_engine_deep_gap_c.py 等 |
 | second_order_injection | SecondOrderInjectionEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_i.py, test_engine_deep_gap_d.py |
 | stored_param_chain | StoredParamChainEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deep_gap_d.py |
+| ua_gate | UAGateEngine | check | 已测试（专项单测，无 fixture） | — | test_ua_gate_engine.py |
 
 ## 静态普查有、运行时面未加载（单列，不计入分母）
 
@@ -148,3 +149,4 @@
 - schema_fuzz
 - second_order_injection
 - stored_param_chain
+- ua_gate

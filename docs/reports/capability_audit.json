@@ -1,11 +1,11 @@
 {
- "generated_at": "2026-12-13T19:20:17.460545+00:00",
+ "generated_at": "2026-12-13T21:43:57.743818+00:00",
  "counts": {
-  "registry_total": 104,
+  "registry_total": 105,
   "fast_total": 84,
   "standard_total": 96,
   "fast_no_cost": 0,
-  "unlisted_engines": 6
+  "unlisted_engines": 7
  },
  "engines": [
   {
@@ -773,6 +773,14 @@
    "in_fast": true,
    "in_standard": true,
    "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "ua_gate",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
    "cost_registered": true,
    "not_in_fast_reason": ""
   },

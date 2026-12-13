@@ -2792,8 +2792,8 @@ class TestFullProfileGuard:
         want = set(prof.engines)
         keep = [n for n in registry if (not want or n in want)]
         assert set(keep) == set(registry), "空元组展开语义被破坏"
-        assert len(registry) == 104, (
-            f"ENGINE_REGISTRY 应为 104 个（2026-12-11 R10 快照：+redis_unauth 真靶收编），实际 {len(registry)}；"
+        assert len(registry) == 105, (
+            f"ENGINE_REGISTRY 应为 105 个（2026-12-14 R16 快照：+ua_gate UA 门禁差异引擎），实际 {len(registry)}；"
             "若引擎新增，请同步更新本断言与 full 档 description"
         )
 
