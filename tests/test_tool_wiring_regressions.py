@@ -606,10 +606,10 @@ _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
     "forge": "Solidity 动态 fuzz：code/engines/fuzz_adapter.py 直调 forge test --json（"
              "2026-12-06 接线，治理内超时保护，不经 run_tool/tools.yaml）；"
              "二进制 v1.10.1（~/.foundry/bin，foundryup 安装）",
-    "cast": "链上只读验证：code/engines/onchain_adapter.py 直调 cast call（"
-            "2026-12-06 A 层 P2 接线，ONCHAIN_RPC_URL 空则 fail-closed 跳过，"
-            "只读 eth_call 永不签名，不经 run_tool/tools.yaml）；"
-            "二进制 ~/.foundry/bin（foundryup 安装）",
+    # ⚠️ 2026-12-14 **移除 cast 豁免**：治目 tool_directory.yaml 同步删掉了 cast
+    # 声明 —— A 层只读链上验证已改为直连 JSON-RPC（onchain_adapter 内置 keccak-256
+    # + eth_call/eth_getStorageAt），不再调用 Foundry 二进制；白名单与治目成对存在，
+    # 治目不再声明它则此处必须移除（否则会被判定为口径漂移）。
     "nikto": "由 cve_nuclei.run_nikto 经 run_tool('nikto') 直调，参数硬编码故无需 tools.yaml 配置",
     "amass": "已声明且二进制可执行（--probe 实测 EXECUTABLE），但尚无调用点。"
              "2026-10-14 实测三处更正：`amass enum` 默认即被动（-passive 已废弃，"
@@ -888,6 +888,10 @@ _SRC_SUBPROCESS_BASELINE = 36
 # 余量 2 -> 1：forge 直调与 slither/trivy 同模式（适配器直调，二进制路径
 # 经 get_tool_path 治理解析，豁免理由见 forge 条目）。
 _ALLOWED_SRC_MARGIN = frozenset({0, 1})
+# 2026-12-14：onchain_adapter.py 的 cast call 直连（asyncio create_subprocess_exec）
+# **已移除** —— 改为直连 JSON-RPC（内置 keccak-256 + eth_call），src 侧直连实测
+# 36 -> 35 ⇒ 余量 0 -> 1，仍在 _ALLOWED_SRC_MARGIN = {0, 1} 内，**未抬基线**、
+# 未放宽上限。2026-12-06 的 {1} -> {0, 1} 变更记录保留于下。
 # 2026-12-06：{1} -> {0, 1} —— onchain_adapter.py 新增 1 处治理内直连（asyncio
 # create_subprocess_exec，cast call 只读链上验证，A 层 P2），同 fuzz_adapter 模式；
 # 0 亦声明合法（额度被治理内用途用满的如实记账）。src 侧上限语义不变。

@@ -625,7 +625,7 @@ async def run_code_audit(args):
             errors.append(f"Forge fuzz 扫描跳过/失败: {e}")
             print(f"⚠️ Forge fuzz 扫描跳过/失败: {e}")
 
-        # Step 2.9: Onchain read-only verification (P2, 2026-12-06) —— cast call 只读，永不签名
+        # Step 2.9: Onchain read-only verification (P2, 2026-12-06；2026-12-14 改为直连 JSON-RPC) —— eth_call 只读，永不签名
         try:
             from vulnclaw.code.engines.onchain_adapter import OnchainVerifyAdapter
 

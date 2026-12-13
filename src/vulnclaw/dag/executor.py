@@ -724,8 +724,9 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         optional_tasks.append((
             "slither", asyncio.create_task(SlitherAdapter().scan(repo_path))))
 
-    # Onchain read-only verification (P2): adapter 内三门 fail-closed（ENABLE_SAST/RPC 配置/cast 存在），
+    # Onchain read-only verification (P2): adapter 内三门 fail-closed（ENABLE_SAST/RPC 配置/目标含 0x 地址），
     # 未配置时 scan 返回 []，不产生「Not scanned」噪音——与 trivy/slither 的缺工具告警语义不同。
+    # 2026-12-14：不再依赖 cast 二进制（改为直连 JSON-RPC 只读 eth_call）。
     optional_tasks.append((
         "onchain", asyncio.create_task(OnchainVerifyAdapter().scan(repo_path))))
 

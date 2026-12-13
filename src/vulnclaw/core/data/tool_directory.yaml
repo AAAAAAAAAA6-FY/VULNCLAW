@@ -383,16 +383,14 @@ tools:
     # foundryup 安装 Foundry 工具链（~/.foundry/bin/forge.exe）；由 code/engines/fuzz_adapter.py
     # 直调 `forge test --json`，**不经 run_tool**。只把失败的 fuzz counterexample /
     # invariant 违例上报为发现；真实接线见 code_audit_runner.py Step 2.8。
-  cast:
-    capability: sast
-    evidence_shape: "code_findings[]"
-    when_to_use: "配置了 ONCHAIN_RPC_URL 且目标含 0x 合约地址，需只读链上状态实证"
-    limitations: "只读 eth_call（owner/admin/implementation），永不签名或发送交易；无 RPC 端点时 fail-closed 跳过"
-    side_effect: read
-    danger: safe
-    # Foundry 工具链（~/.foundry/bin/cast.exe）；由 code/engines/onchain_adapter.py
-    # 直调 `cast call <addr> <func> --rpc-url`，**不经 run_tool**。2026-12-06 A 层 P2；
-    # 真实接线见 code_audit_runner.py Step 2.9。
+  # ⚠️ 2026-12-14 **移除 cast 声明**：A 层链上只读验证已改为**直连 JSON-RPC**
+  # （code/engines/onchain_adapter.py 内置 keccak-256 计算 selector + eth_call /
+  # eth_getStorageAt 只读调用），**不再依赖 Foundry 二进制**（本机也未安装 cast）。
+  # 保留声明会退化成「声明了却永远跑不到」的空头条目（与 amass 同型），故删除；
+  # 对应地 tests/test_tool_wiring_regressions.py 的 _GOVERNED_NOT_IN_RUNTIME_MANIFESTS
+  # 里的 cast 豁免也一并移除（治目与豁免成对存在）。
+  # 原能力仍在：A 层 P2 只读链上验证接线见 code_audit_runner.py Step 2.9，
+  # 治理语义不变（只读、永不签名、无 RPC 端点时 fail-closed 跳过）。
   # ---- 2026-09-17 补录（第二批）：实测「二进制存在且可用、但治理目录缺声明」的 4 个 ----
   # 判定依据：用 core/tool_registry.tool_available() 实测为 True（与 run_tool 解析口径一致），
   # 但既不在此目录、也不在 ai/tools.py 的 AI 工具表里 —— 属"可调用但无人调用"的孤儿。

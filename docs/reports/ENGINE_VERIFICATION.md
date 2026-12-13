@@ -106,22 +106,22 @@
 | xss | XSSEngine | check | 已验证（fixture+测试引用） | xss.yaml | test_adjudication.py, test_agent_node_cancel_flush.py, test_ai_plan_and_dom.py 等 |
 | xxe | XXEEngine | check | 已验证（fixture+测试引用） | xxe.yaml | test_benchmark_eval.py, test_core_imports.py, test_cost_model.py 等 |
 | ad_enum | ADEnumEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_ad_enum_guard.py, test_ad_enum_new_paths.py, test_core_imports.py 等 |
-| authz_idor | AuthzIDOREngine | scan+check | 已测试（专项单测，无 fixture） | — | test_auth_scan.py, test_capability_audit.py, test_engine_priority_registration.py |
+| authz_idor | AuthzIDOREngine | scan+check | 已测试（专项单测，无 fixture） | — | test_auth_scan.py, test_capability_audit.py, test_engine_deep_gap_c.py 等 |
 | business_probe | BusinessLogicEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_bizlogic_fixture_proof.py, test_business_invariants.py, test_business_logic_engine.py 等 |
 | cross_subdomain | CrossSubdomainEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_cross_subdomain_engine_guard.py, test_engine_count_snapshot_guard.py 等 |
 | dependency_manifest | DependencyManifestEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_dependency_manifest.py, test_dependency_manifest_endpoints.py 等 |
-| form_post_probe | FormPostEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_g.py, test_form_post_engine.py 等 |
-| form_stored_xss | FormStoredXSSEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_g.py |
-| iac_misconfig | IacMisconfigEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_capability_audit.py, test_core_imports.py, test_engine_priority_registration.py 等 |
+| form_post_probe | FormPostEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_g.py, test_engine_deep_gap_d.py 等 |
+| form_stored_xss | FormStoredXSSEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_g.py, test_engine_deep_gap_d.py |
+| iac_misconfig | IacMisconfigEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_capability_audit.py, test_core_imports.py, test_engine_deep_gap_b.py 等 |
 | mobile_static | MobileStaticEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_ad_enum_guard.py, test_capability_audit.py, test_core_imports.py 等 |
-| ot_probe | OTProbeEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_priority_registration.py, test_new_capability_engines_guard.py 等 |
-| phishing_domain | PhishingDomainEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_coverage_fallback.py, test_fast_profile_coverage.py 等 |
-| protocol_fuzz | ProtocolFuzzEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_priority_registration.py, test_new_capability_engines_guard.py 等 |
+| ot_probe | OTProbeEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deep_gap_a.py, test_engine_priority_registration.py 等 |
+| phishing_domain | PhishingDomainEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_coverage_fallback.py, test_engine_deep_gap_e.py 等 |
+| protocol_fuzz | ProtocolFuzzEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deep_gap_a.py, test_engine_priority_registration.py 等 |
 | re_static | REStaticEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_ad_enum_guard.py, test_capability_audit.py, test_core_imports.py 等 |
-| redis_unauth | RedisUnauthEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_b5_convergence_gate.py, test_business_invariants.py, test_core_imports.py |
-| schema_fuzz | SchemaFuzzEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_deadfix_p23.py, test_engine_priority_registration.py 等 |
-| second_order_injection | SecondOrderInjectionEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_i.py |
-| stored_param_chain | StoredParamChainEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py |
+| redis_unauth | RedisUnauthEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_b5_convergence_gate.py, test_business_invariants.py, test_core_imports.py 等 |
+| schema_fuzz | SchemaFuzzEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_deadfix_p23.py, test_engine_deep_gap_c.py 等 |
+| second_order_injection | SecondOrderInjectionEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_i.py, test_engine_deep_gap_d.py |
+| stored_param_chain | StoredParamChainEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deep_gap_d.py |
 
 ## 静态普查有、运行时面未加载（单列，不计入分母）
 

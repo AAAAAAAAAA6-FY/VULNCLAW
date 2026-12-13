@@ -10,7 +10,7 @@
 |---|---|---|---|---|---|
 | `password_reset` | 3 | 1 | 4 | password_reset.yaml | `密码重置-token未绑定身份（越权重置）`, `密码重置-弱重置令牌特征`, `密码重置-用户枚举面`, `密码重置-缺少速率限制/验证` |
 | `security_headers` | 15 | 1 | 16 | security_headers.yaml | `CSP default-src 过于宽泛`, `CSP 允许 unsafe-eval`, `CSP 允许 unsafe-inline`, `CSP 缺乏 default-src`, `Cookie 缺乏 HttpOnly 标志`, `Cookie 缺乏 SameSite 标志`（含动态 type，未计全） |
-| `session` | 6 | 1 | 14 | session.yaml | `Cookie 缺少 HttpOnly 标志`, `Cookie 缺少 SameSite 标志`, `Cookie 缺少 Secure 标志`, `PHP类型混淆-校验绕过(松散比较/数组参数)`, `Session Cookie 无过期时间`, `Session ID 为可解码结构（hex 编码内容可预测）` |
+| `session` | 6 | 1 | 17 | session.yaml | `Cookie 缺少 HttpOnly 标志`, `Cookie 缺少 SameSite 标志`, `Cookie 缺少 Secure 标志`, `PHP类型混淆-校验绕过(松散比较/数组参数)`, `Session Cookie 无过期时间`, `Session ID 为可解码结构（hex 编码内容可预测）` |
 | `struts2_ognl` | 2 | 1 | 5 | struts2_ognl.yaml | `Struts2 OGNL注入(S2-045 Content-Type RCE-响应头回证)`, `Struts2 OGNL注入(S2-045 Content-Type 目标级自探针)`, `Struts2 OGNL注入(数学回显)`, `Struts2 OGNL注入-疑似(S2-045 Content-Type 目标级自探针)`, `Struts2 OGNL注入-疑似(报错)` |
 
 ## 全部引擎（对照表）
@@ -78,7 +78,7 @@
 | `rfi` | 2 | 2 | OK |
 | `security_headers` | 15 | 16 | 疑似缺分支 |
 | `sequence_chain` | 3 | 3 | ORACLE(单测覆盖) |
-| `session` | 6 | 14 | 疑似缺分支 |
+| `session` | 6 | 17 | 疑似缺分支 |
 | `shiro_rememberme` | 2 | 2 | OK |
 | `solr_exposure` | 2 | 2 | OK |
 | `source_code_leak` | 3 | 0 | OK |

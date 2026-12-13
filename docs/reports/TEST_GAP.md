@@ -12,11 +12,11 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**652** 个
-- 测试函数：**8962** 个
+- 测试文件：**659** 个
+- 测试函数：**9014** 个
 - 引擎总数：**104** ｜ 有测试提及（AST 口径）：**104** ｜ **未被提及：0**
-- 深度覆盖（DEPTH）：**87** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
-- 深度缺口（严格口径）：**17** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
+- 深度覆盖（DEPTH）：**104** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
+- 深度缺口（严格口径）：**0** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
 
 ## 关键模块覆盖
 
@@ -282,6 +282,7 @@
 | test_llm_degrade_eight.py | 13 |
 | test_negative_endpoint_filter.py | 13 |
 | test_no_new_lab_hardcode.py | 13 |
+| test_onchain_adapter.py | 13 |
 | test_post_exploit_playbook.py | 13 |
 | test_profile_scope.py | 13 |
 | test_rate_limiter_bound_guard.py | 13 |
@@ -350,6 +351,7 @@
 | test_defect_d_subdomain_task_log.py | 10 |
 | test_egress_ssrf_guard.py | 10 |
 | test_endpoint_form_normalization.py | 10 |
+| test_engine_deep_gap_e.py | 10 |
 | test_experiment_power_lock.py | 10 |
 | test_ffuf_cache_key.py | 10 |
 | test_form_post_engine.py | 10 |
@@ -395,6 +397,7 @@
 | test_distributed_coordinator.py | 9 |
 | test_el_deadline_determinism.py | 9 |
 | test_engine_deadline_determinism_g.py | 9 |
+| test_engine_deep_gap_c.py | 9 |
 | test_engine_priority_registration.py | 9 |
 | test_filename_safety.py | 9 |
 | test_fixture_gated_classification.py | 9 |
@@ -437,6 +440,8 @@
 | test_defect_g_dynamic_mark_guard.py | 8 |
 | test_defect_i_payload_none_cap.py | 8 |
 | test_dns_rebinding.py | 8 |
+| test_engine_deep_gap_b.py | 8 |
+| test_engine_deep_gap_f.py | 8 |
 | test_engine_emitter_guard.py | 8 |
 | test_experiment_loop_e2e.py | 8 |
 | test_hang_risk_guard.py | 8 |
@@ -542,7 +547,6 @@
 | test_lab_base_guard.py | 6 |
 | test_local_filter_evidence_kinds.py | 6 |
 | test_lockfile_promise_is_honest.py | 6 |
-| test_onchain_adapter.py | 6 |
 | test_oob_url_probe.py | 6 |
 | test_poc_generator.py | 6 |
 | test_predicate_coverage.py | 6 |
@@ -618,6 +622,7 @@
 | test_default_credential_baseline.py | 4 |
 | test_degradation_state.py | 4 |
 | test_endpoint_discovery_dedup.py | 4 |
+| test_engine_deep_gap_d.py | 4 |
 | test_engine_schema.py | 4 |
 | test_engine_tool_coverage.py | 4 |
 | test_fastjson_log4shell.py | 4 |
@@ -656,12 +661,14 @@
 | test_cmdi_wildcard_probe.py | 3 |
 | test_confirm_scoring.py | 3 |
 | test_crawler_fetch_failure_guard.py | 3 |
+| test_ctf_benchmark_lanes_governance.py | 3 |
 | test_dead_export_guard.py | 3 |
 | test_deep_chimera.py | 3 |
 | test_deser_cookie_probe.py | 3 |
 | test_endpoint_param_chain_real_taskgen.py | 3 |
 | test_engine_count_snapshot_guard.py | 3 |
 | test_engine_deadline_determinism_h.py | 3 |
+| test_engine_deep_gap_a.py | 3 |
 | test_experiment_loop_real_data.py | 3 |
 | test_graphql_endpoint_audit.py | 3 |
 | test_info_leak_rootpage.py | 3 |
@@ -704,7 +711,7 @@
 | test_engine_fixtures.py | 1 |
 | test_mark_fp_e2e.py | 1 |
 
-## 深度缺口引擎名单（严格口径：17 个引擎缺 deep 行为级测试）
+## 深度缺口引擎名单（严格口径：0 个引擎缺 deep 行为级测试）
 
 > DEPTH 总数只回答「有多少」，本表回答「缺哪些」（audit-test ①-1：此前该维度
 > 只报数字不出名单 ⇒ 缺口不可执行）。判据与 DEPTH 同源：引擎类名未被名含
@@ -713,23 +720,6 @@
 
 | 引擎名 | 文件 | 类 | Top候选 |
 |---|---|---|---|
-| `ad_enum` | ad_enum_engine.py | ADEnumEngine |  |
-| `schema_fuzz` | api_security_engines.py | SchemaFuzzEngine |  |
-| `authz_idor` | auth_credential_engines.py | AuthzIDOREngine |  |
-| `business_probe` | business_logic_engine.py | BusinessLogicEngine |  |
-| `cross_subdomain` | cross_subdomain_engines.py | CrossSubdomainEngine |  |
-| `dependency_manifest` | dependency_manifest_engine.py | DependencyManifestEngine |  |
-| `form_post_probe` | form_post_engines.py | FormPostEngine |  |
-| `form_stored_xss` | form_post_engines.py | FormStoredXSSEngine |  |
-| `iac_misconfig` | iac_misconfig_engine.py | IacMisconfigEngine |  |
-| `mobile_static` | mobile_static_engine.py | MobileStaticEngine |  |
-| `ot_probe` | ot_probe_engine.py | OTProbeEngine |  |
-| `phishing_domain` | phishing_domain_engine.py | PhishingDomainEngine |  |
-| `protocol_fuzz` | protocol_fuzz_engine.py | ProtocolFuzzEngine |  |
-| `re_static` | re_static_engine.py | REStaticEngine |  |
-| `redis_unauth` | redis_probe_engine.py | RedisUnauthEngine |  |
-| `second_order_injection` | second_order_injection_engines.py | SecondOrderInjectionEngine |  |
-| `stored_param_chain` | stored_param_chain_engines.py | StoredParamChainEngine |  |
 
 ## 引擎测试 gap（0 个从未被测试提及）
 
