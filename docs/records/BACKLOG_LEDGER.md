@@ -238,3 +238,11 @@
 - **AD 攻击路径**：deep 用例覆盖 LDAP 匿名枚举 / AS-REP Roasting / Kerberoasting / 无约束委派 / 协议转换 / SID History / 弱密码策略与 LAPS 缺失 / krbtgt 老化 / AdminCount 孤儿 / SMB null session / referral 追踪命名上下文。
 - **诚实边界（仍挂账，不假装结）**：①P0-1 本轮全量回归 11133 例 + 1 skipped 正在跑，收口后回填结论；②H1 API token —— Edge Cookies 被运行中 msedge.exe 独占锁（copy2/裸读/esentutl/robocopy /B/CreateFileW SHARE_ALL/immutable=1 五种绕过全败）、CF 挑战挡自动化登录 ⇒ 按用户口径「实在弄不到直接放弃」挂账，不再阻塞主线；③natas32/33 依赖 natas28 CBC POA 突破（OTW 现网 CGI.pm 4.x 结构性死亡），永久挂账；④pico 报告 finding_count 收敛属独立工程，不在本轮。
 
+### 附4 追记20（2026-12-14 05:50，R16d 收口：allowlist 修复 + ua_gate 引擎 + deep 扩展三连提交）
+- **allowlist 白名单越界存量缺陷已修**：src/vulnclaw/ai/orchestration/phases/phases_taskgen.py L3661 前插白名单二次过滤（_hint_pairs/_body_pairs 按 _prof_allow 裁剪），修掉「无参端点提示派发把空池当无过滤 ⇒ 派白名单外 xss(source=crawl_noparam_hint)」；guard 5 passed。commit 7ed0084。
+- **deep 扩展三连**：test_engine_deep_gap_a.py +3（ot_probe_enip 正例 / fuzz connection_error outcome=error / redis wrong-pong 负控，commit 7ed0084）；test_engine_deep_gap_f.py 8→11（dependency_manifest safe_versions/empty_manifest 负控 + OSV 离线正例，子代理交付，commit 82c3a02）。
+- **新引擎 ua_gate（commit 4c6b0d7，8 files +364）**：src/vulnclaw/engines/ua_gate_engine.py（自动注册，105th 引擎）；特权 UA 差分（picobrowser/googlebot/bingbot/curl），_decide 四判据=状态跃迁/flag_token/grant_phrase/长度跃迁，_MAX_VARIANTS=3；tests/test_ua_gate_engine.py 17 passed；registry 快照 104→105（test_core_imports.py:2795）。**闭环联动：picobrowser(18115) MISS 根因「引擎无 UA 变体派发」已补上 ⇒ 下一轮 ctf_bench 应转 HIT。**
+- **报告链全量重生成**：test_coverage/fixture_branch/apts/engine_verification/capability/engine_registry_check 六脚本 → generated_reports_guard 24 passed RC=0；TEST_FILES=659 TEST_FUNCS=9017 ENGINES=105 GAP=0 DEPTH=105 DEEP_GAP=0。
+- **全量回归 job bash-22a9b22f20be497e** 后台跑至 ~65%+，FAILED_LINES=0；收口（EXITCODE+FAILED 汇总）后回填本条 P0-1 结论。
+- **挂账不变**：H1 API token / natas32-33 / pico finding_count 收敛。
+
