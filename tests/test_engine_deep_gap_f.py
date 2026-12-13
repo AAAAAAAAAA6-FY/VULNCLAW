@@ -360,3 +360,289 @@ async def test_dependency_manifest_deep_positive_endpoints_pool_routes_manifest_
         ("package.json 命中危险包特征 1 项", "lodash==3.10.1 → High"),
         "package.json",
     )
+
+
+# ============================================================
+# 负控 C：清单里只有安全版本（lodash 4.17.21 / PyYAML 6.0）
+# ⇒ 对应包不产危险依赖版本 finding（按 type 过滤 + 计数差分）
+# ============================================================
+@pytest.mark.asyncio
+async def test_dependency_manifest_deep_negative_safe_versions(monkeypatch):
+    pkg_body = json.dumps({
+        "name": "demo-app",
+        "dependencies": {"lodash": "4.17.21", "react": "18.2.0"},
+    })
+    req_body = "PyYAML==6.0\nrequests==2.31.0\n"
+    transport = _install_transport(monkeypatch, {
+        "/package.json": (200, pkg_body),
+        "/requirements.txt": (200, req_body),
+    })
+    eng = DependencyManifestEngine()
+
+    req_findings = await eng.scan("http://127.0.0.1:18088/requirements.txt", session=None)
+
+    assert _findings_by_type(req_findings, "危险依赖版本") == [], \
+        f"PyYAML 6.0 在阈值 5.4 之外，不应产危险依赖版本 finding，实得 {req_findings}"
+    assert len(req_findings) == 1, \
+        f"安全清单只应产 1 条基线 finding，实得 {req_findings}"
+    _deep_positive(
+        req_findings[0],
+        "依赖审计：信息暴露",
+        ("requirements.txt 可公开访问（状态 200）", "解析出 2 个依赖", "PyYAML==6.0"),
+        "requirements.txt",
+    )
+
+    npm_findings = await eng.scan("http://127.0.0.1:18089/package.json", session=None)
+
+    assert _findings_by_type(npm_findings, "危险依赖版本") == [], \
+        f"lodash 4.17.21 在阈值 4.17.12 之外，不应产危险依赖版本 finding，实得 {npm_findings}"
+    assert len(npm_findings) == 1, \
+        f"安全清单只应产 1 条基线 finding，实得 {npm_findings}"
+    _deep_positive(
+        npm_findings[0],
+        "依赖审计：信息暴露",
+        ("package.json 可公开访问（状态 200）", "解析出 2 个依赖", "lodash==4.17.21"),
+        "package.json",
+    )
+    assert transport.calls == ["http://127.0.0.1:18088/requirements.txt",
+                              "http://127.0.0.1:18089/package.json"], \
+        f"只应各请求一次清单端点，实得 {transport.calls}"
+
+
+# ============================================================
+# 负控 D：空清单（空 package.json / 全空白 requirements 内容）
+# ⇒ 引擎 fail-closed 早期返回，零 manifest finding
+# ============================================================
+@pytest.mark.asyncio
+async def test_dependency_manifest_deep_negative_empty_manifest(monkeypatch):
+    transport = _install_transport(monkeypatch, {
+        "/package.json": (200, ""),
+        "/requirements.txt": (200, "   \n"),
+    })
+    eng = DependencyManifestEngine()
+
+    pkg_findings = await eng.scan("http://127.0.0.1:18090/package.json", session=None)
+    req_findings = await eng.scan("http://127.0.0.1:18091/requirements.txt", session=None)
+
+    assert pkg_findings == [], \
+        f"空 package.json 内容不得产出任何 finding，实得 {pkg_findings}"
+    assert req_findings == [], \
+        f"空白 requirements 内容不得产出任何 finding，实得 {req_findings}"
+    assert _findings_by_type(pkg_findings, "依赖审计") == []
+    assert _findings_by_type(req_findings, "依赖审计") == []
+    assert transport.calls == ["http://127.0.0.1:18090/package.json",
+                              "http://127.0.0.1:18091/requirements.txt"], \
+        f"两个清单端点各请求一次，实得 {transport.calls}"
+
+
+# ============================================================
+# 正例 6：可控 _scan_osv 桩返回预置 OSV 响应 JSON（走真实 _parse_osv_json）
+# ⇒ 产出含 CVE 编号的危险依赖版本 finding（零外连，纯本地桩）
+# ============================================================
+@pytest.mark.asyncio
+async def test_dependency_manifest_deep_positive_osv_offline(monkeypatch):
+    body = json.dumps({
+        "name": "demo-app",
+        "lockfileVersion": 2,
+        "packages": {
+            "": {"name": "demo-app", "version": "1.0.0"},
+            "node_modules/lodash": {"version": "3.10.1"},
+        },
+    })
+    transport = _install_transport(monkeypatch, {"/package-lock.json": (200, body)})
+    # 预置 OSV 响应 JSON（osv-scanner --format json 实测结构：
+    # results[].packages[].package{name,version} + vulnerabilities[] + groups[]）
+    preset_osv_json = json.dumps({
+        "results": [{
+            "packages": [{
+                "package": {"name": "lodash", "version": "3.10.1"},
+                "vulnerabilities": [
+                    {"id": "CVE-2019-10744",
+                     "database_specific": {"severity": "HIGH"}},
+                ],
+                "groups": [
+                    {"ids": ["CVE-2019-10744", "CVE-2020-8203"],
+                     "max_severity": "7.4"},
+                ],
+            }],
+        }],
+    })
+    osv_calls = []
+
+    async def _fake_osv(self, osv_bin, basename, osv_body):
+        osv_calls.append((osv_bin, basename, osv_body))
+        # 用真实解析器吃预置 OSV 响应 JSON，保证桩输出结构与生产路径逐字同源
+        return self._parse_osv_json(preset_osv_json)
+
+    monkeypatch.setattr(DependencyManifestEngine, "_scan_osv", _fake_osv)
+    monkeypatch.setattr(DependencyManifestEngine, "_resolve_osv_binary",
+                        staticmethod(lambda: "thirdparty/osv-scanner/osv-scanner.exe"))
+
+    eng = DependencyManifestEngine()
+    target = "http://127.0.0.1:18092/package-lock.json"
+    findings = await eng.scan(target, session=None)
+
+    dangerous = _findings_by_type(findings, "危险依赖版本")
+    assert len(dangerous) == 1, f"期望 1 条 OSV 判定源的危险依赖版本 finding，实得 {findings}"
+    hit = dangerous[0]
+    _deep_positive(
+        hit,
+        "依赖审计：危险依赖版本",
+        ("package-lock.json 命中 OSV 影响区间 1 包",
+         "版本级判定外包 osv-scanner", "lodash==3.10.1 → High",
+         "OSV 影响区间命中 1 组", "CVE-2019-10744", "CVE-2020-8203"),
+        "package-lock.json",
+    )
+    assert hit["url"] == target
+    assert hit["severity"] == "High"
+    assert hit["packages"] == [{"name": "lodash", "version": "3.10.1"}]
+    assert "CVE-2019-10744" in str(hit["evidence"]), \
+        f"finding 必须携带 CVE 编号，实得 evidence: {hit.get('evidence')}"
+    # 外包通道确实被走到，且拿到的是二进制路径 + 锁文件名 + 原文
+    assert osv_calls == [("thirdparty/osv-scanner/osv-scanner.exe",
+                          "package-lock.json", body)], \
+        f"_scan_osv 桩调用记录异常，实得 {osv_calls}"
+    assert transport.calls == [target]
+
+
+# ============================================================
+# 负控 C：清单里只有安全版本（lodash 4.17.21 / PyYAML 6.0）
+# ⇒ 对应包不产危险依赖版本 finding（按 type 过滤 + 计数差分）
+# ============================================================
+@pytest.mark.asyncio
+async def test_dependency_manifest_deep_negative_safe_versions(monkeypatch):
+    pkg_body = json.dumps({
+        "name": "demo-app",
+        "dependencies": {"lodash": "4.17.21", "react": "18.2.0"},
+    })
+    req_body = "PyYAML==6.0\nrequests==2.31.0\n"
+    transport = _install_transport(monkeypatch, {
+        "/package.json": (200, pkg_body),
+        "/requirements.txt": (200, req_body),
+    })
+    eng = DependencyManifestEngine()
+
+    req_findings = await eng.scan("http://127.0.0.1:18088/requirements.txt", session=None)
+
+    assert _findings_by_type(req_findings, "危险依赖版本") == [], \
+        f"PyYAML 6.0 在阈值 5.4 之外，不应产危险依赖版本 finding，实得 {req_findings}"
+    assert len(req_findings) == 1, \
+        f"安全清单只应产 1 条基线 finding，实得 {req_findings}"
+    _deep_positive(
+        req_findings[0],
+        "依赖审计：信息暴露",
+        ("requirements.txt 可公开访问（状态 200）", "解析出 2 个依赖", "PyYAML==6.0"),
+        "requirements.txt",
+    )
+
+    npm_findings = await eng.scan("http://127.0.0.1:18089/package.json", session=None)
+
+    assert _findings_by_type(npm_findings, "危险依赖版本") == [], \
+        f"lodash 4.17.21 在阈值 4.17.12 之外，不应产危险依赖版本 finding，实得 {npm_findings}"
+    assert len(npm_findings) == 1, \
+        f"安全清单只应产 1 条基线 finding，实得 {npm_findings}"
+    _deep_positive(
+        npm_findings[0],
+        "依赖审计：信息暴露",
+        ("package.json 可公开访问（状态 200）", "解析出 2 个依赖", "lodash==4.17.21"),
+        "package.json",
+    )
+    assert transport.calls == ["http://127.0.0.1:18088/requirements.txt",
+                              "http://127.0.0.1:18089/package.json"], \
+        f"只应各请求一次清单端点，实得 {transport.calls}"
+
+
+# ============================================================
+# 负控 D：空清单（空 package.json / 全空白 requirements 内容）
+# ⇒ 引擎 fail-closed 早期返回，零 manifest finding
+# ============================================================
+@pytest.mark.asyncio
+async def test_dependency_manifest_deep_negative_empty_manifest(monkeypatch):
+    transport = _install_transport(monkeypatch, {
+        "/package.json": (200, ""),
+        "/requirements.txt": (200, "   \n"),
+    })
+    eng = DependencyManifestEngine()
+
+    pkg_findings = await eng.scan("http://127.0.0.1:18090/package.json", session=None)
+    req_findings = await eng.scan("http://127.0.0.1:18091/requirements.txt", session=None)
+
+    assert pkg_findings == [], \
+        f"空 package.json 内容不得产出任何 finding，实得 {pkg_findings}"
+    assert req_findings == [], \
+        f"空白 requirements 内容不得产出任何 finding，实得 {req_findings}"
+    assert _findings_by_type(pkg_findings, "依赖审计") == []
+    assert _findings_by_type(req_findings, "依赖审计") == []
+    assert transport.calls == ["http://127.0.0.1:18090/package.json",
+                              "http://127.0.0.1:18091/requirements.txt"], \
+        f"两个清单端点各请求一次，实得 {transport.calls}"
+
+
+# ============================================================
+# 正例 6：可控 _scan_osv 桩返回预置 OSV 响应 JSON（走真实 _parse_osv_json）
+# ⇒ 产出含 CVE 编号的危险依赖版本 finding（零外连，纯本地桩）
+# ============================================================
+@pytest.mark.asyncio
+async def test_dependency_manifest_deep_positive_osv_offline(monkeypatch):
+    body = json.dumps({
+        "name": "demo-app",
+        "lockfileVersion": 2,
+        "packages": {
+            "": {"name": "demo-app", "version": "1.0.0"},
+            "node_modules/lodash": {"version": "3.10.1"},
+        },
+    })
+    transport = _install_transport(monkeypatch, {"/package-lock.json": (200, body)})
+    # 预置 OSV 响应 JSON（osv-scanner --format json 实测结构：
+    # results[].packages[].package{name,version} + vulnerabilities[] + groups[]）
+    preset_osv_json = json.dumps({
+        "results": [{
+            "packages": [{
+                "package": {"name": "lodash", "version": "3.10.1"},
+                "vulnerabilities": [
+                    {"id": "CVE-2019-10744",
+                     "database_specific": {"severity": "HIGH"}},
+                ],
+                "groups": [
+                    {"ids": ["CVE-2019-10744", "CVE-2020-8203"],
+                     "max_severity": "7.4"},
+                ],
+            }],
+        }],
+    })
+    osv_calls = []
+
+    async def _fake_osv(self, osv_bin, basename, osv_body):
+        osv_calls.append((osv_bin, basename, osv_body))
+        # 用真实解析器吃预置 OSV 响应 JSON，保证桩输出结构与生产路径逐字同源
+        return self._parse_osv_json(preset_osv_json)
+
+    monkeypatch.setattr(DependencyManifestEngine, "_scan_osv", _fake_osv)
+    monkeypatch.setattr(DependencyManifestEngine, "_resolve_osv_binary",
+                        staticmethod(lambda: "thirdparty/osv-scanner/osv-scanner.exe"))
+
+    eng = DependencyManifestEngine()
+    target = "http://127.0.0.1:18092/package-lock.json"
+    findings = await eng.scan(target, session=None)
+
+    dangerous = _findings_by_type(findings, "危险依赖版本")
+    assert len(dangerous) == 1, f"期望 1 条 OSV 判定源的危险依赖版本 finding，实得 {findings}"
+    hit = dangerous[0]
+    _deep_positive(
+        hit,
+        "依赖审计：危险依赖版本",
+        ("package-lock.json 命中 OSV 影响区间 1 包",
+         "版本级判定外包 osv-scanner", "lodash==3.10.1 → High",
+         "OSV 影响区间命中 1 组", "CVE-2019-10744", "CVE-2020-8203"),
+        "package-lock.json",
+    )
+    assert hit["url"] == target
+    assert hit["severity"] == "High"
+    assert hit["packages"] == [{"name": "lodash", "version": "3.10.1"}]
+    assert "CVE-2019-10744" in str(hit["evidence"]), \
+        f"finding 必须携带 CVE 编号，实得 evidence: {hit.get('evidence')}"
+    # 外包通道确实被走到，且拿到的是二进制路径 + 锁文件名 + 原文
+    assert osv_calls == [("thirdparty/osv-scanner/osv-scanner.exe",
+                          "package-lock.json", body)], \
+        f"_scan_osv 桩调用记录异常，实得 {osv_calls}"
+    assert transport.calls == [target]
