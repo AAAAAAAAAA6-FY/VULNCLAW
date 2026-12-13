@@ -110,6 +110,11 @@ PRIORITY_P1: Tuple[str, ...] = (
     # 2026-12-11 R10 收尾: Session-A 三引擎补注册 P1(它们早已在 FAST_COVERAGE
     # 但漏了 P1, 违反 FAST_COVERAGE 每项必须 P1 契约, test_fast_profile_coverage 判红)
     "schema_fuzz", "stored_param_chain", "second_order_injection",
+    # 2026-12-14 R16: ua_gate (UA 门禁差异引擎, commit 4c6b0d7) is registered
+    # but was absent from _GENERIC_ENGINES -- engine_allowlist_for() filtered it
+    # out of every standard scan (same structural hole as deep_chimera above);
+    # without this slot the pico-picobrowser bench fixture can never HIT.
+    "ua_gate",
 )
 
 #:
