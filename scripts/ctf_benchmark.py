@@ -402,15 +402,17 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
     # glm-4.7 限流重试上（单题 20 分钟+ 不收敛），且引入非确定性。差异如实记录。
     # ALLOWED_SCOPE：.env 里写死了 signup.ticketmaster.com（历史遗留），会拒掉
     # 非该域目标（natas-0 烟测实测被启动中止）。
-    # ⚠️ 2026-10-18 治理通道实况：run_tool 的 __ctf_scanner__ 直通分支从
-    # kwargs.get("env") 取环境（tool_registry.py:1316），而 env 是 run_tool 的
-    # **显式形参** ⇒ env 永远到不了子进程（src 缺陷，本任务不改 src）。
-    # 绕开法：把覆盖直接写进**本进程 os.environ**——registry 的
-    # _tool_child_env 用 dict(os.environ) 起底，天然带下去。逐题串行执行，无竞态。
-    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    os.environ["AI_MODE"] = "0"
-    os.environ["AI_MODELS"] = ""
-    os.environ["ALLOWED_SCOPE"] = _target_host(ch)
+    # R15 并行度治理（2026-12-13）：per-challenge 子进程环境改为显式传参
+    # （run_tool kwargs.get("env") → _run_passthrough proc_kwargs["env"]，
+    # tool_registry.py:1934 直通分支已实证透传），不再污染本进程 os.environ
+    # ——并行车道下全局环境覆盖是竞态源头（R14 十二回归嫌疑根因治理）。
+    # ALLOWED_SCOPE per-ch 隔离；env=None 时才回退 dict(os.environ)（串行口径保留）。
+    child_env = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "AI_MODE": "0",
+        "AI_MODELS": "",
+        "ALLOWED_SCOPE": _target_host(ch),
+    }
 
     # 2026-10-18 烟测实测：capture=True 分支在 Windows 上会挂死 —— scan.py 子进程
     # 退出后 communicate() 仍等不到 EOF（asyncio proactor 管道 + 子进程孙代继承写端的
@@ -423,6 +425,7 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
             args=cmd,
             timeout=1500,
             cwd=str(PROJECT_ROOT),
+            env=child_env,
             stdout_path=str(scan_dir / "scanner_stdout.log"),
             capture=False,
         )
@@ -715,6 +718,7 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="忽略已有 result.json 重扫")
     ap.add_argument("--report-only", action="store_true", help="只汇总已有结果生成报告")
     ap.add_argument("--profile-override", default="", help="临时替换所有选中题的 profile（烟测提速用）")
+    ap.add_argument("--lanes", type=int, default=1, help="并行车道数（默认 1=串行；R15 并行度治理：>1 时线程池派发，per-ch 环境显式传参无竞态）")
     args = ap.parse_args()
 
     RUN_DIR.mkdir(parents=True, exist_ok=True)
@@ -738,18 +742,41 @@ def main() -> int:
         return 0
 
     results = []
-    for c in chs:
-        _log(f"== {c['id']}（{c['vuln_type']}/{c.get('difficulty')}）profile={c.get('profile')}")
-        try:
-            r = run_challenge(c, force=args.force)
-        except Exception as e:  # noqa: BLE001 单题失败不中断整批
-            r = BenchResult(challenge_id=c["id"], status="ERROR", vuln_type=c["vuln_type"],
-                            platform=c["platform"], error=repr(e))
-        out = RUN_DIR / c["id"] / "result.json"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(r.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
-        _log(f"   -> {r.status} findings={r.finding_count} {r.seconds:.0f}s {r.error}")
-        results.append(r)
+    if args.lanes > 1:
+        # R15 并行度治理：ThreadPool 派发（每车道独立 run_challenge；run_scanner
+        # 已改 per-ch 显式 env，全局 os.environ 零污染 ⇒ 车道间无环境竞态）。
+        from concurrent.futures import ThreadPoolExecutor
+        lanes = min(int(args.lanes), len(chs) or 1)
+        _log(f"== 并行车道数 lanes={lanes}（治理口径：<=5 建议，防熔断/429 压缩探测面）")
+
+        def _one(c):
+            _log(f"== {c['id']}（{c['vuln_type']}/{c.get('difficulty')}）profile={c.get('profile')}")
+            try:
+                return run_challenge(c, force=args.force)
+            except Exception as e:  # noqa: BLE001 单题失败不中断整批
+                return BenchResult(challenge_id=c["id"], status="ERROR", vuln_type=c["vuln_type"],
+                                   platform=c["platform"], error=repr(e))
+
+        with ThreadPoolExecutor(max_workers=lanes) as pool:
+            for r in pool.map(_one, chs):
+                out = RUN_DIR / r.challenge_id / "result.json"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps(r.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
+                _log(f"   -> {r.status} findings={r.finding_count} {r.seconds:.0f}s {r.error}")
+                results.append(r)
+    else:
+        for c in chs:
+            _log(f"== {c['id']}（{c['vuln_type']}/{c.get('difficulty')}）profile={c.get('profile')}")
+            try:
+                r = run_challenge(c, force=args.force)
+            except Exception as e:  # noqa: BLE001 单题失败不中断整批
+                r = BenchResult(challenge_id=c["id"], status="ERROR", vuln_type=c["vuln_type"],
+                                platform=c["platform"], error=repr(e))
+            out = RUN_DIR / c["id"] / "result.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(r.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
+            _log(f"   -> {r.status} findings={r.finding_count} {r.seconds:.0f}s {r.error}")
+            results.append(r)
     write_report(results)
     return 0
 
