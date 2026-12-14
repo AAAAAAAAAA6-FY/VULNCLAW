@@ -114,6 +114,7 @@ class UAGateEngine(BaseEngine):
                         session=session,
                         headers={"User-Agent": ua_value},
                         timeout=8,
+                        no_dedup=True,  # UA 差分必须重观察同一 URL（去重键不含 UA，否则回放基线响应）
                     )
                 except Exception:  # noqa: BLE001 - 单变体失败不影响其余变体
                     continue
@@ -171,7 +172,7 @@ class UAGateEngine(BaseEngine):
                 baseline = (base[0], base[1] if isinstance(base[1], str) else "")
                 for ua_label, ua_value in UA_VARIANTS[:_MAX_VARIANTS]:
                     try:
-                        resp = await async_get(url, session=session, headers={"User-Agent": ua_value}, timeout=8)
+                        resp = await async_get(url, session=session, headers={"User-Agent": ua_value}, timeout=8, no_dedup=True)
                     except Exception:  # noqa: BLE001 - 单变体失败不影响其余变体
                         continue
                     if not isinstance(resp, tuple) or len(resp) < 2:
