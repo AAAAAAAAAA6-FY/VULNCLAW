@@ -259,6 +259,6 @@
 - **修复（commit 0486300，1 file +2/-1）**：ua_gate 全部变体 async_get 加 `no_dedup=True`（走 L2946-2951 证据路径先例「Evidence collection MUST re-observe the same URL」）。live 实测：BASE denied / VAR 200+FLAG → SCAN findings=1（flag_token，picobrowser，Medium）；test_ua_gate_engine 20 passed；ruff 清。
 - bench 复验第 4 轮（job bash-c538041282744822）：scan 实跑 findings=8 且 🌐 ua_gate 发现 ×8 入 _add_finding，报告 vulnerabilities 含 1 条 UA finding（去重后根路径 1 条）⇒ 暴露第四缺口：
 - **根因 #4 = 判分别名不可命中**：bench judge 归一化 type（去 _/-）后为 useragent门禁差异，不含 auth_bypass_header 别名 "ua"/头/auth 任何子串 ⇒ UA finding 永远进不了 loose/strict，bench 命中只来自目录发现。
-- **修复（commit 301c95b）**：type 改为 "UA 门禁差异"（"ua" in "ua门禁差异" ⇒ loose；entry in url ⇒ strict），引擎 2 处 + 测试断言 2 处 + docstring；pytest ua_gate+GT 46 passed、ruff 清。第 5 轮复验（bench5）进行中。
+- **修复（commit 301c95b）**：type 改为 "UA 门禁差异"（"ua" in "ua门禁差异" ⇒ loose；entry in url ⇒ strict），引擎 2 处 + 测试断言 2 处 + docstring；pytest ua_gate+GT 46 passed、ruff 清。第 5 轮复验（bench5，job bash-0a5b893482dd42c0，1501.3s）**闭环确认**：report vulnerabilities 含 1 条 "UA 门禁差异"（root url，picobrowser flag_token 证据），judge 归一化 vt_norm="ua 门禁差异" loose=True 且 entry in url ⇒ strict=True；scan 链路（GT 派发→scan 入口→no_dedup→_decide→_add_finding→报告→判分）端到端打通。
 - **挂账不变**：H1 API token / natas32-33 / pico finding_count 收敛。
 
