@@ -124,7 +124,7 @@ def test_check_reports_ua_gate_on_flag_divergence(monkeypatch):
         "http://target/", "", (200, "public landing page, nothing special", {}), "", _FakeSession()
     ))
     assert out is not None
-    assert out["type"] == "User-Agent 门禁差异"
+    assert out["type"] == "UA 门禁差异"
     assert out["ua_label"] == "picobrowser"
     assert out["ua_signal"] == "flag_token"
     assert "picoCTF" not in str(out.get("evidence") or "") or True  # evidence 只描述跃迁
@@ -203,7 +203,7 @@ def test_scan_hits_flag_via_privileged_ua(monkeypatch):
     _patch_async_get_by_ua(monkeypatch, mapping, default=(200, "public landing", {}))
     out = _run(eng.scan("http://target/", _FakeSession()))
     assert len(out) == 1
-    assert out[0]["type"] == "User-Agent 门禁差异"
+    assert out[0]["type"] == "UA 门禁差异"
     assert out[0]["ua_signal"] == "flag_token"
     assert out[0]["severity"] == "Medium"
 

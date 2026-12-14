@@ -19,7 +19,7 @@ mobile_engines.mobile_ua_auth_bypass 做「移动 UA 401 / 桌面 UA 200」差�
      /FLAG{...} 或「welcome, admin」类放行话术）；
   3. 长度跃迁：两响应体长度比 > 3 且特权 UA 更长（基线 < 4096B，防大页噪声）。
 
-报 type="User-Agent 门禁差异"（命中 auth_bypass_header 判分别名 ua/头/鉴权）。
+报 type="UA 门禁差异"（"ua" 命中 auth_bypass_header 判分别名 ua/头/鉴权；旧名 "User-Agent 门禁差异" 归一化后不含 "ua" 子串，判分匹配失败，2026-12-14 bench4 实证）。
 判据全部纯函数化（_decide），便于单测；网络仅 1 + len(UA_VARIANTS) 次只读 GET。
 """
 
@@ -126,7 +126,7 @@ class UAGateEngine(BaseEngine):
                 if hit:
                     return {
                         "url": url,
-                        "type": "User-Agent 门禁差异",
+                        "type": "UA 门禁差异",
                         "engine_confidence": "中",
                         "evidence": (
                             f"切换 User-Agent（{ua_label}）后响应跃迁 "
@@ -181,7 +181,7 @@ class UAGateEngine(BaseEngine):
                     if hit:
                         findings.append({
                             "url": url,
-                            "type": "User-Agent 门禁差异",
+                            "type": "UA 门禁差异",
                             "severity": "Medium",
                             "engine_confidence": "中",
                             "evidence": (
