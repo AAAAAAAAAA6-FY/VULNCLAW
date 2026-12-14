@@ -262,3 +262,10 @@
 - **修复（commit 301c95b）**：type 改为 "UA 门禁差异"（"ua" in "ua门禁差异" ⇒ loose；entry in url ⇒ strict），引擎 2 处 + 测试断言 2 处 + docstring；pytest ua_gate+GT 46 passed、ruff 清。第 5 轮复验（bench5，job bash-0a5b893482dd42c0，1501.3s）**闭环确认**：report vulnerabilities 含 1 条 "UA 门禁差异"（root url，picobrowser flag_token 证据），judge 归一化 vt_norm="ua 门禁差异" loose=True 且 entry in url ⇒ strict=True；scan 链路（GT 派发→scan 入口→no_dedup→_decide→_add_finding→报告→判分）端到端打通。
 - **挂账不变**：H1 API token / natas32-33 / pico finding_count 收敛。
 
+### 附4 追记22（2026-12-14 23:35，R16j 收尾清点：H1 搁置 + natas28 复验 + P0-1 回归重启）
+- **H1 API token 用户决定搁置（m34840）**：密码遗忘。技术面已到顶：v20 app-bound 解密全死路（elevator COM 类未注册 REGDB_E_CLASSNOTFOUND、无管理员起服务）；复制 profile headful Edge（9333 端口）CF managed challenge 自动通过、登录页渲染完整，watcher 脚本 _runtime_cache/h1_login_watcher.py 已就绪 —— 用户重置密码后在 9333 窗口登录即可自动收割 token。挂账性质：等待用户输入，无自动化路径。
+- **natas28 ECB forge 复验（本轮）**：tail-const/sfix0-const 均 True，FORGE-OR11/FORGE-UNION 仍 EMPTY（与 R16i 收口结论一致）；normal search 'the' 正常返回 LI（CT_LEN 80）⇒ 通道活着、forging 结构仍差最后一块拼图。natas32/33 依赖链（28→31→32）继续挂账，技术方案已定案（追记17）。
+- **P0-1 全量回归重启**：job bash-8facafbba0024349（前台进程模式，pytest 直接作为 job 主进程；修正先前 shell `&` 后台化陷阱 —— shell 退出 JobObject kill-on-close 连带杀 pytest，EXITCODE=0 假象）。日志 _runtime_cache/full_regression_r16d.log，收口口径 = EXITCODE 行 + FAILED 计数，绿后回填本条。
+- **pico finding_count 收敛**：口径已澄清（追记19/20：渲染层引擎×端点枚举计数，非误报；判分键 HIT_STRICT 生效），收敛属独立工程，本轮不再展开。
+- **挂账终态**：H1 token（等用户重置密码）/ natas28 POA 拼图（进而 32/33）/ pico 收敛（独立工程）。
+
