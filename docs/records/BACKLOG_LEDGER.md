@@ -246,3 +246,19 @@
 - **全量回归 job bash-22a9b22f20be497e** 后台跑至 ~65%+，FAILED_LINES=0；收口（EXITCODE+FAILED 汇总）后回填本条 P0-1 结论。
 - **挂账不变**：H1 API token / natas32-33 / pico finding_count 收敛。
 
+
+### 附4 追记21（2026-12-14 07:20，R16e：ua_gate 调度饥饿修复）
+- **ua_gate 目标级池 0 派发根因已修（commit 0d55939）**：pico-picobrowser 复跑 HIT_STRICT 但 ua_gate 未开火 ⇒ 取证：660 次 pick 全部 priority-8 参数任务，ua_gate 兜底入目标级池 priority=6 被 5148 任务洪泛饿死（1501.5s 墙钟 QPS1.0 只够 660 picks）。与 2026-11-17 form_post_probe 同判据：加入 `_GT_DIRECT_GLOBAL_ENGINES`（priority 12 > 兜底 11 > 参数级最高 10）。
+- 修复：`src/vulnclaw/ai/orchestration/phases/phases_taskgen.py` `_GT_DIRECT_GLOBAL_ENGINES` + ua_gate；`tests/test_global_engine_priority.py` 成员断言 + parametrize + outrank 回归三处同步（2 files +14/-1）。
+- 验收：test_global_engine_priority + test_ua_gate_engine **44 passed**；test_engine_priority_registration + test_fast_profile_coverage **16 passed**；ruff 改动行 0 错（7 存量均在未触碰区）。
+- 冰山检查：兜底同批 9 引擎均在 `_GENERIC_ENGINES` 参数级池，无同类饥饿。
+- bench 复验第 2 轮（job bash-d48a694fc00d4a05，1501.1s）：**调度修复已生效**（scanner log 出现 pick task_p19860 ua_gate/，GT 直连优先级；此前 660 picks 全是 p8）但引擎零执行 ⇒ 暴露第二缺口：全局任务无 param，scanner.run_engine 走 scan 分支，ua_gate 只有 check ⇒ "无可用入口(scan=False,check=True,param=False)" ValueError 静默失败。
+- **第二缺口修复（commit 2e22e6f，2 files +101）**：UAGateEngine 补 async def scan(target,session)——候选=kwargs 侦察页(form_pages/endpoints)+根路径，去重上限 8，每端点 1 基线 + 3 特权 UA 变体跑同一 _decide 判据，finding 形态同 check（+severity Medium）。+3 scan 单测 ⇒ test_ua_gate_engine **20 passed**；quartet（GT+ua_gate+registration+coverage）**62 passed**；ruff 两文件 All checks passed。
+- bench 复验第 3 轮（job bash-bbee67a36efb4c0e，1501s）：**scan 入口已打通**（scanner log 08:00:04 pick ua_gate/ + 08:00:09 🧪 [UAGate] 入口 candidates=8 → 完成 findings=0 urls=8）但 finding 仍为 0 ⇒ 暴露第三缺口：
+- **根因 #3 = HTTP 去重键不含 UA**：core/utils.py `_req_dedup_key` = method+URL+body+Cookie，User-Agent 头不参与 ⇒ 变 UA 的变体请求被 `http_dedup_should_skip` 判重，`_dedup_replay` 回放缓存的基线响应（denied 文本）⇒ _decide 恒 None（dedup TTL 600s 默认）。
+- **修复（commit 0486300，1 file +2/-1）**：ua_gate 全部变体 async_get 加 `no_dedup=True`（走 L2946-2951 证据路径先例「Evidence collection MUST re-observe the same URL」）。live 实测：BASE denied / VAR 200+FLAG → SCAN findings=1（flag_token，picobrowser，Medium）；test_ua_gate_engine 20 passed；ruff 清。
+- bench 复验第 4 轮（job bash-c538041282744822）：scan 实跑 findings=8 且 🌐 ua_gate 发现 ×8 入 _add_finding，报告 vulnerabilities 含 1 条 UA finding（去重后根路径 1 条）⇒ 暴露第四缺口：
+- **根因 #4 = 判分别名不可命中**：bench judge 归一化 type（去 _/-）后为 useragent门禁差异，不含 auth_bypass_header 别名 "ua"/头/auth 任何子串 ⇒ UA finding 永远进不了 loose/strict，bench 命中只来自目录发现。
+- **修复（commit 301c95b）**：type 改为 "UA 门禁差异"（"ua" in "ua门禁差异" ⇒ loose；entry in url ⇒ strict），引擎 2 处 + 测试断言 2 处 + docstring；pytest ua_gate+GT 46 passed、ruff 清。第 5 轮复验（bench5）进行中。
+- **挂账不变**：H1 API token / natas32-33 / pico finding_count 收敛。
+
