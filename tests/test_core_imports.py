@@ -2889,8 +2889,8 @@ class TestFullProfileGuard:
         # _GENERIC_ENGINES 里因此有 3 条重复项，91 项只有 88 个唯一引擎。
         # 2026-11-17: 90 -> 91 (form_post_probe) -> 92 (form_stored_xss); both
         # POST-chain engines are registered in PRIORITY_P1 and covered here.
-        assert len(_sp._GENERIC_ENGINES) == 96, (
-            f"_GENERIC_ENGINES 应为 96（2026-12-11 R10 快照：+redis_unauth +Session-A 三引擎 P1 补注册），实际 {len(_sp._GENERIC_ENGINES)}"
+        assert len(_sp._GENERIC_ENGINES) == 97, (
+            f"_GENERIC_ENGINES 应为 97（2026-12-14 R16：+ua_gate P1 补注册，scan_profiles.py:117），实际 {len(_sp._GENERIC_ENGINES)}"
         )
         _SNAPSHOT = {
             # fast 档 2026-10-20 扩表：P0 13 项 + FAST_COVERAGE_ENGINES 7 项 = 20 项；

@@ -3983,6 +3983,8 @@ async def _generate_tasks(self):
         # （6379 无 HTTP 面），protocol_fuzz 刻意排除 Redis（写破坏纪律）。
         # 本引擎只读 PING/INFO/DBSIZE，授权口径同 ad_enum。
         "redis_unauth",
+        # 2026-12-14 R16\uff1aUA \u95e8\u7981\u5dee\u5f02\u5f15\u64ce\u9759\u6001\u6ce8\u518c\u5230\u76ee\u6807\u7ea7\u6c60\uff08\u540c redis_unauth \u53e3\u5f84\uff09\u3002
+        "ua_gate",
     ]
     try:
         from vulnclaw.core.scanner import get_all_engines

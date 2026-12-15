@@ -226,3 +226,30 @@ def test_scan_tolerates_endpoint_failure(monkeypatch):
     monkeypatch.setattr(ug, "async_get", _boom)
     out = _run(eng.scan("http://target/", _FakeSession(), endpoints=["http://target/x"]))
     assert out == []
+
+# ---------------------------------------------------------------------------
+# 深度正例（DEPTH 口径）：scan() 全链 → finding.evidence / payload 断言
+# ---------------------------------------------------------------------------
+
+def test_ua_gate_scan_deep_positive(monkeypatch):
+    """UAGateEngine.scan() 全链：基线 403 + 特权 UA 200 跃迁 ⇒ 契约齐全的 finding。"""
+    eng = UAGateEngine()
+    seen = []
+
+    async def _fake(url, session=None, headers=None, timeout=None, **kwargs):
+        seen.append((url, (headers or {}).get("User-Agent")))
+        ua = (headers or {}).get("User-Agent") or ""
+        if ua.startswith("picobrowser"):
+            return (200, "admin dashboard — secret data", {})
+        return (403, "forbidden", {})
+
+    monkeypatch.setattr(ug, "async_get", _fake)
+    findings = _run(eng.scan("http://target/admin", _FakeSession(), form_pages=[]))
+    assert findings and len(findings) == 1, findings
+    f = findings[0]
+    payload = f.get("ua_label", "") + ":" + f.get("ua_signal", "")
+    evidence = f.get("evidence", "")
+    assert "evidence" and evidence.strip() and "picobrowser" in evidence, evidence
+    assert "payload" and payload.strip() and "status" in payload, payload
+    assert f["type"] == "UA 门禁差异" and f["severity"] == "Medium"
+    assert any(u and u.startswith("picobrowser") for _, u in seen), seen

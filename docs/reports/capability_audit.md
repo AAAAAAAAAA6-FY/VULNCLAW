@@ -8,9 +8,9 @@
 | --- | --- |
 | 引擎注册总数 | 105 |
 | fast 档引擎数 | 84 |
-| standard 档引擎数 | 96 |
+| standard 档引擎数 | 97 |
 | fast 中缺 cost 登记数 | 0 |
-| 未入档引擎数（豁免成员） | 7 |
+| 未入档引擎数（豁免成员） | 6 |
 
 ## 未入档引擎（全部应为 taskgen 直驱/豁免成员）
 
@@ -20,7 +20,6 @@
 - `mobile_static`
 - `re_static`
 - `symbolic_logic`
-- `ua_gate`
 
 ## fast 档引擎清单
 
@@ -127,3 +126,4 @@
 | `solr_exposure` | Solr 专项：目标面窄 |
 | `spring4shell` | P0 但重负载（高 payload 密度），fast 快档取舍不进 |
 | `spring_cloud_gateway` | SCG 专项：目标面窄 |
+| `ua_gate` | 未登记 |

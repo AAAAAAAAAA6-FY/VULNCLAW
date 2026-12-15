@@ -1,7 +1,7 @@
 # 引擎适用条件登记表（ENGINE_APPLICABILITY）
 
 > 由 scripts/eval_infra_bootstrap.py 生成（P2-10，幂等产物）；勿手改。
-> can_detect 段缺失的引擎标 UNVERIFIED（登记 28 个）
+> can_detect 段缺失的引擎标 UNVERIFIED（登记 29 个）
 
 | 引擎 | 类 | 模块 | can_detect | cannot_detect |
 |---|---|---|---|---|
@@ -101,6 +101,7 @@
 | swagger_api_doc | SwaggerApiDocEngine | vulnclaw.engines.logic_leak_engines_2 | Swagger UI / OpenAPI / api-docs 文档暴露（API 面测绘） |  |
 | symbolic_logic | SymbolicLogicEngine | vulnclaw.engines.symbolic_engine | 符号执行逻辑洞引擎（越权 / 金额篡改 / 数量越界 / 流程跳跃 / 幂等 / 溢出）。 |  |
 | tls_security | TlsSecurityEngine | vulnclaw.engines.net_tls_dns_engines | TLS/SSL 传输层安全检测（废弃协议 / 弱加密套件 / 证书无效或过期） |  |
+| ua_gate | UAGateEngine | vulnclaw.engines.ua_gate_engine | UNVERIFIED |  |
 | verb_tampering | VerbTamperingEngine | vulnclaw.engines.logic_leak_engines_2 | UNVERIFIED |  |
 | view_state | ViewStateEngine | vulnclaw.engines.framework_zero_day_engines | .NET ViewState MAC 校验缺失检测（scan 型：篡改 __VIEWSTATE 观察回显） |  |
 | weak_credential | WeakCredentialEngine | vulnclaw.engines.auth_credential_engines | 2026-09-15 评审补录） - can_detect: 仅对明确识别出的登录端点（/login、/admin/login 等 LOGIN_PATHS 覆盖）尝试常见默认凭据与极弱口令（DEFAU | 需验证码/滑块/人机交互的登录；不在字典内的非默认凭据或企业专有口令；启用多因素认证的端点；路径不在 LOGIN_PATHS 覆盖范围的自定义登录接口。 |

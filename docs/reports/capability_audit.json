@@ -1,11 +1,11 @@
 {
- "generated_at": "2026-12-13T21:43:57.743818+00:00",
+ "generated_at": "2026-12-15T12:12:53.091847+00:00",
  "counts": {
   "registry_total": 105,
   "fast_total": 84,
-  "standard_total": 96,
+  "standard_total": 97,
   "fast_no_cost": 0,
-  "unlisted_engines": 7
+  "unlisted_engines": 6
  },
  "engines": [
   {
@@ -779,8 +779,8 @@
   {
    "engine": "ua_gate",
    "in_fast": false,
-   "in_standard": false,
-   "priority": "unlisted",
+   "in_standard": true,
+   "priority": "P1",
    "cost_registered": true,
    "not_in_fast_reason": ""
   },

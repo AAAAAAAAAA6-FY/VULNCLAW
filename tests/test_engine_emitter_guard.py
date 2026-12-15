@@ -73,6 +73,7 @@ NOT_YET_MIGRATED: dict[str, int] = {
     "web_advanced_engines.py": 3,
     "web_xss_engines.py": 3,
     "websocket_security.py": 5,
+    "ua_gate_engine.py": 1,  # 2026-12-14 R16 新引擎（UA 门禁差异），存量发射点 1
 }
 
 

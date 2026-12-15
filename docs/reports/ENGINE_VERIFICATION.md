@@ -122,7 +122,7 @@
 | schema_fuzz | SchemaFuzzEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_deadfix_p23.py, test_engine_deep_gap_c.py 等 |
 | second_order_injection | SecondOrderInjectionEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deadline_determinism_i.py, test_engine_deep_gap_d.py |
 | stored_param_chain | StoredParamChainEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_core_imports.py, test_engine_deep_gap_d.py |
-| ua_gate | UAGateEngine | check | 已测试（专项单测，无 fixture） | — | test_ua_gate_engine.py |
+| ua_gate | UAGateEngine | scan+check | 已测试（专项单测，无 fixture） | — | test_global_engine_priority.py, test_ua_gate_engine.py |
 
 ## 静态普查有、运行时面未加载（单列，不计入分母）
 
