@@ -279,3 +279,10 @@
 - **P0-1 分块回归收口**：全量 14% 挂死 RCA=环境易感（Windows glob fd + 累积线程），非代码缺陷（solo/pair 全绿）。分块取证：chunk1（a-c 127 文件）EXIT=0；chunk2（d-z 532 文件）4% 处 1 F + Timeout → 拆 5 子块（job bash-265f003cbc9148d9）终态 **SUB1_EXIT=0 / SUB2_EXIT=1 / SUB3_EXIT=0 / SUB4_EXIT=0 / SUB5_EXIT=0**。唯一失败 = test_generated_reports_guard（入库报告 104/9044 过期 vs 现生 105/9045）→ 已跑 scripts/engine_registry_check.py + test_coverage_audit.py 重生成报告，guard 24 passed 全绿。**659 文件 / 11163 测试全绿（0 hang）**。
 - **挂账终态（更新）**：H1 token（等用户重置密码，watcher 就绪）/ natas33（宿主硬阻断）/ pico finding_count 收敛（独立工程）。
 
+### 附4 追记24（2026-12-16 02:55，R16m：P2-6 CTF 39 题跑满结清 + natas16/32 重跑收口 + natas32 exec 机制性死定案）
+- **natas-16 重跑 MISS 收口**：旧 result ERROR（"no report within 2500s (poll-based, lanen4)" 3760s 超时）→ --force 单题重跑（job bash-c26bd08c8d8e4f74）1533.5s 正常完成：finding 16 / confirm 0 / MISS 无 ERROR。cmdi_blind 盲注无回显无 OOB（interactsh 禁用 + natas16 输出 grep 过滤）⇒ 引擎能力边界内合理判负，非缺陷。ERROR 计数清零。
+- **natas-32 单题重跑 MISS 收口**：plan 密码回填后旧 result 还是 SKIPPED（全量批秒退幂等跳过残留）→ --force 重跑（job bash-223ed3f1477d4c0c）1546s：finding 15 / MISS 无 ERROR。lfi_log_poisoning 对 natas32 无解（CGI 唯一 sink 机制性死，见下）。
+- **natas32 exec 机制性死（子代理终报，修正追记23 归因）**：非宿主阻断而是 perl 语义——`while (<$file>)` 中 $file 是 CGI.pm 字符串 → 编译为 readline($file)，仅接受已存在句柄名（ARGV/STDIN/DATA）；pipe `|cmd|` / glob `<*>` 语法只在 open() 或字面量 `<>` 生效（OTW 已改版源码，旧 writeup pipe 解法对应旧版 open(FH,$file)）。计时 oracle sleep 均值 0.58s≈基线（零延迟，早期毛刺=OTW 服务器负载）；glob/txt 组合全空；特殊句柄 STDERR/DATA/ARGVOUT 全空。任意文件读成立（/etc/passwd 69 行、/proc/self/cmdline 实锤 query→@ARGV），但 /etc/natas_webpass/natas33 对 natas32 CGI 进程不可读（权限隔离生效）。请求形态（复用价值）：multipart [txt file='ARGV', 真上传, submit='Upload'] + query 无= 参数，txt 字段必须在前。
+- **P2-6 结清（39 题跑满达成）**：50 题聚合（docs/reports/CTF_BENCHMARK_RESULT.md 重聚合版）：**可判分 49 = MISS 31 + HIT_LOOSE 5 + HIT_STRICT 13（严格 26.5% / 宽松 36.7%），SKIPPED_NO_AUTH 1（natas-33）**，ERROR 0。39 题（batch=1）全部有终态判分；batch=0 后备 11 题中 natas-32 已判分、natas-33 结构性挂账（密码需 exec，见上）。单题 --force 会整体重写 RESULT.md（单题口径）⇒ 补跑一次无 --force 幂等全量聚合恢复 50 题口径（job bash-a3f9986227fb4827 EXIT=0）。
+- **挂账终态**：H1 token（等用户重置密码）/ natas-33（exec 机制性死，非宿主）/ pico finding_count 收敛（子代理跑验证中）。
+
