@@ -269,3 +269,13 @@
 - **pico finding_count 收敛**：口径已澄清（追记19/20：渲染层引擎×端点枚举计数，非误报；判分键 HIT_STRICT 生效），收敛属独立工程，本轮不再展开。
 - **挂账终态**：H1 token（等用户重置密码）/ natas28 POA 拼图（进而 32/33）/ pico 收敛（独立工程）。
 
+### 附4 追记23（2026-12-16 01:05，R16l：natas 链 28-32 全破 + natas32/33 宿主硬阻断定案 + P0-1 分块回归收口）
+
+- **natas28 ECB splice 破解（SOLVED）**：P_true=38（posmap 逐位 diff 定位）、S=29；正确姿势 c1=mkct('%'*42)[:80]（纯 % 填 pattern）+ c2=mkct('A'*9+chr(39)+' UNION SELECT password FROM users-- ')[48:]（stored quote 落 byte48 切点；A*10+' 则 byte48 是 backslash 被转义 → 0 行）；模板为单引号 LIKE '%{q}%'（双引号路线全 0 行；早期 1121+1 行是 pattern 匹配 '- ' 的假阳性）；UNION 列数必须 1（2-6 列全 970）；页面 ORDER BY RAND() LIMIT 3 → 多打几次，密码在第 23 行。**natas29 = hwgoYUiGWoSZAqphtCAZf7u1jS16KEah**。
+- **natas29 perl CGI 管道注入（SOLVED）**：file='|cmd\x00' 管道执行（\x00 截断 CGI 参数拼接，参数被忽略）；带空格命令用 $IFS；'natas' 关键词被过滤 → shell glob 绕过 '|cat$IFS/etc/nat[a]s_webpass/nat[a]s30' → **natas30 = frO4U4zCfVJXq2zG5HSVNjA46nQGzoqF**。
+- **natas30 perl DBI quote 类型注入（SOLVED）**：多值 username → list context → $dbh->quote(值, 类型) 第二参为 SQL type；type=4(SQL_INTEGER) 时值不加引号 → POST username=('0 or 1=1', '4') + password=b → WHERE 恒真 → **natas31 = aQzrirxwd2Wiaoq8HnSjcc8IUWlxdd1z**。
+- **natas31 CGI.pm ARGV magic 任意文件读（SOLVED）**：multipart 传 txt file='ARGV' + 真 upload + **submit='Upload' 必须存在**（早期失败根因=漏 submit）→ param('file')='ARGV' → while(<ARGV>) 读 @ARGV → Apache mod_cgi 把无'='query 按空格切进 @ARGV → POST /index.pl?/etc/natas_webpass/natas32 → **natas32 = Rc3837d6qd3KoW0R2IgKssMXRX06btgY**。natas 0-32 全 SOLVED（natas_passwords.json 28-32 已入库）。
+- **natas32/33 宿主硬阻断（定案挂账）**：index.pl 唯一 sink=while(<$file>)，按挑战设计需 code exec 跑 webroot binary（名字未知）。死路全固化：①pipe open 静默失败（timing 0.61s vs 1.32s；|echo>/tmp 副作用 proof 未创建文件；/bin/sh=/bin/dash 存在排除 shell 缺失）②@ARGV 单词限制（raw space 被 Apache 400；%20 与 + 均不分词）③binary 名 35 候选 GET 404 + 8 绝对路径文件读全 miss ④/cgi-bin/ 403 空 ⑤autoindex off（/tmp/ 403）⑥/proc/net/tcp 不可读。natas33 密码需 exec 拿 → 挂账等宿主策略变化（writeup 检索全堵，纯本地推理）。
+- **P0-1 分块回归收口**：全量 14% 挂死 RCA=环境易感（Windows glob fd + 累积线程），非代码缺陷（solo/pair 全绿）。分块取证：chunk1（a-c 127 文件）EXIT=0；chunk2（d-z 532 文件）4% 处 1 F + Timeout → 拆 5 子块（job bash-265f003cbc9148d9）终态 **SUB1_EXIT=0 / SUB2_EXIT=1 / SUB3_EXIT=0 / SUB4_EXIT=0 / SUB5_EXIT=0**。唯一失败 = test_generated_reports_guard（入库报告 104/9044 过期 vs 现生 105/9045）→ 已跑 scripts/engine_registry_check.py + test_coverage_audit.py 重生成报告，guard 24 passed 全绿。**659 文件 / 11163 测试全绿（0 hang）**。
+- **挂账终态（更新）**：H1 token（等用户重置密码，watcher 就绪）/ natas33（宿主硬阻断）/ pico finding_count 收敛（独立工程）。
+

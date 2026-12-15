@@ -8,14 +8,13 @@
 
 | 状态 | 数量 | 含义 |
 |---|---|---|
-| OK（已接入注册/调度链路） | 104 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
-| 两处均缺（需确认是否跑得到） | 1 | 既未导出也未入任何池（连 `_known_unscheduled` 都没声明）→**扫描时根本跑不到** |
+| OK（已接入注册/调度链路） | 105 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
+| 两处均缺（需确认是否跑得到） | 0 | 既未导出也未入任何池（连 `_known_unscheduled` 都没声明）→**扫描时根本跑不到** |
 
 ## 明细
 
 | 引擎名 | 文件 | 类 | 在 __init__ | 在 __all__ | 在任务池 | 已声明未调度 | 状态 |
 |---|---|---|---|---|---|---|---|
-| `ua_gate` | ua_gate_engine.py | UAGateEngine | 否 | 否 | 否 | 否 | 两处均缺（需确认是否跑得到） |
 | `ad_enum` | ad_enum_engine.py | ADEnumEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `admin_console_exposure` | framework_zero_day_engines_2.py | AdminConsoleExposureEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `api_security` | api_security_engines.py | APISecurityEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
@@ -112,6 +111,7 @@
 | `swagger_api_doc` | logic_leak_engines_2.py | SwaggerApiDocEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `symbolic_logic` | symbolic_engine.py | SymbolicLogicEngine | 是 | 是 | 否 | 是（故意不调度） | OK（已接入注册/调度链路） |
 | `tls_security` | net_tls_dns_engines.py | TlsSecurityEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `ua_gate` | ua_gate_engine.py | UAGateEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `verb_tampering` | logic_leak_engines_2.py | VerbTamperingEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `view_state` | framework_zero_day_engines.py | ViewStateEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `weak_credential` | auth_credential_engines.py | WeakCredentialEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
