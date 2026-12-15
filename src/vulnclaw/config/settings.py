@@ -398,6 +398,14 @@ class Settings(BaseSettings):
     # Critical 同描述打散多端点，主报告可读性塌方。
     dedupe_fold_endpoint_signature: bool = Field(True, alias="DEDUPE_FOLD_ENDPOINT_SIGNATURE")
     dedupe_fold_signature_min_variants: int = Field(3, alias="DEDUPE_FOLD_SIGNATURE_MIN_VARIANTS")
+    # 2026-12-16 (R14): 目录发现类 finding 的 per-host 折叠 —— 同一 host 上目录爆破
+    # 逐条发射（type='发现目录: /xxx' 每条不同 ⇒ R11/R13 判据键含 type 命中不了），
+    # pico fixture 实测 5039 条单 host 洪水。同 host 目录发现条数达阈值时折叠为
+    # 1 条代表项（robots/info 等信息类路径优先作代表，保 HIT 判分），明细进
+    # dedupe_ambiguous（fold_reason=dir_discovery_cluster）。阈值 20 宁缺勿滥：
+    # 真实小站 <20 条目录不折叠，零影响。
+    dedupe_fold_dir_discovery: bool = Field(True, alias="DEDUPE_FOLD_DIR_DISCOVERY")
+    dedupe_fold_dir_min_variants: int = Field(20, alias="DEDUPE_FOLD_DIR_MIN_VARIANTS")
     # 2026-12-12 R12-①：CRLF 引擎跨任务簇级等价预探开关（true=对同 host+param
     # 路径变体先单发已知命中 payload 预探，复现即抑制重复 check；关掉即回旧行为）。
     crlf_equiv_skip: bool = Field(True, alias="CRLF_EQUIV_SKIP")

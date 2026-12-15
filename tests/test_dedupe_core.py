@@ -304,3 +304,95 @@ class TestEndpointSignatureFold:
         assert len(sig) == 1
         assert sig[0]["count"] == 7
         assert any(g.get("fold_reason") == "path_variant_cluster" for g in amb)
+
+class TestDirDiscoveryFold:
+    """2026-12-16 (R14): 目录发现 per-host 折叠 —— pico fixture 5039 条单 host 洪水实证。"""
+
+    def _dir(self, host, path):
+        return {
+            "type": f"发现目录: {path}",
+            "url": f"http://{host}{path}",
+            "severity": "Info", "confidence": "high", "verdict": "suspicious",
+            "evidence": f"Directory {path} is accessible", "source": "ffuf",
+        }
+
+    def test_flood_folded_to_alias_rep(self):
+        # 同 host >= 20 条目录发现 ⇒ 折叠为 1 条代表，robots/info 信息类路径优先（保判分 HIT 别名）
+        paths = [f"/p{i}" for i in range(20)] + ["/robots.txt"]
+        items = [self._dir("app.example.com", p) for p in paths]
+        kept, amb = deterministic_dedupe(items)
+        assert len(kept) == 1
+        assert kept[0]["type"] == "发现目录: /robots.txt"
+        assert kept[0].get("folded_count") == 21
+        assert len(kept[0].get("folded_paths", [])) == 21
+        groups = [g for g in amb if g.get("fold_reason") == "dir_discovery_cluster"]
+        assert len(groups) == 1
+        assert groups[0]["count"] == 21
+        assert len(groups[0]["candidates"]) == 21  # 明细层保留全部条目
+
+    def test_small_cluster_not_folded(self):
+        # 真实小站零影响：同 host < 20 条目录发现不折叠
+        items = [self._dir("app.example.com", p) for p in ("/a", "/b", "/c")]
+        kept, amb = deterministic_dedupe(items)
+        assert len(kept) == 3
+        assert not any(g.get("fold_reason") == "dir_discovery_cluster" for g in amb)
+
+    def test_per_host_isolation(self):
+        # 多 host 各自折叠，不跨 host 合并
+        items = [self._dir("h1.example.com", f"/a{i}") for i in range(20)]
+        items += [self._dir("h2.example.com", f"/b{i}") for i in range(20)]
+        kept, amb = deterministic_dedupe(items)
+        assert len(kept) == 2
+        groups = [g for g in amb if g.get("fold_reason") == "dir_discovery_cluster"]
+        assert len(groups) == 2
+
+    def test_non_dir_findings_untouched(self):
+        # 非 '发现目录: ' 前缀 finding 不参与 R14 折叠
+        items = [self._dir("app.example.com", f"/a{i}") for i in range(20)]
+        items.append({"type": "SQL Injection", "url": "http://app.example.com/x",
+                      "severity": "High", "confidence": "high", "verdict": "likely"})
+        kept, amb = deterministic_dedupe(items)
+        assert len(kept) == 2
+        assert any(v.get("type") == "SQL Injection" for v in kept)
+
+    def test_settings_gate_respected(self):
+        """配置族贯通：DEDUPE_FOLD_DIR_DISCOVERY=False 时折叠关闭。"""
+        from vulnclaw.config.settings import settings as _settings
+        from vulnclaw.core import dedupe as _dd
+        original = _settings.dedupe_fold_dir_discovery
+        try:
+            _settings.dedupe_fold_dir_discovery = False
+            assert _dd._dir_fold_threshold() == 0
+            items = [self._dir("app.example.com", f"/p{i}") for i in range(25)]
+            kept, amb = _dd.deterministic_dedupe(items)
+            assert len(kept) == 25
+            assert not any(g.get("fold_reason") == "dir_discovery_cluster" for g in amb)
+        finally:
+            _settings.dedupe_fold_dir_discovery = original
+
+class TestPartialSnapshotFold:
+    """R14 接线守卫：write_partial_snapshot（墙钟 partial 落盘路径）同样执行目录发现折叠。"""
+
+    def test_write_partial_snapshot_folds_dir_flood(self, tmp_path, monkeypatch):
+        import json as _json
+        import vulnclaw.runners.scan_runner as sr
+        findings = [
+            {"type": "发现目录: /dir%d" % i, "url": "http://127.0.0.1:1/dir%d" % i,
+             "source": "ffuf", "severity": "Info", "confidence": "High", "verdict": "suspicious"}
+            for i in range(25)
+        ] + [{"type": "SQL Injection", "url": "http://127.0.0.1:1/x",
+              "severity": "High", "confidence": "High", "verdict": "verified"}]
+        monkeypatch.setattr(sr, "_partial_findings_for_stub", lambda: findings)
+        monkeypatch.setattr(sr, "REPORT_DIR", tmp_path)
+        monkeypatch.setattr(sr, "_partial_state",
+                            lambda: {"full_landed": False, "last_ts": 0.0,
+                                     "target": "127.0.0.1:1", "registered": False})
+        ok = sr.write_partial_snapshot("unit_test", force=True)
+        assert ok is True
+        files = list(tmp_path.glob("report_*_partial.json"))
+        assert files, "partial report 未落盘"
+        payload = _json.loads(files[0].read_text(encoding="utf-8"))
+        vulns = payload.get("vulnerabilities") or []
+        assert len(vulns) < len(findings), "折叠未生效: %d" % len(vulns)
+        dir_kept = [v for v in vulns if str(v.get("type", "")).startswith("发现目录")]
+        assert len(dir_kept) == 1, "目录 finding 应折叠为 1 条, 实得 %d" % len(dir_kept)

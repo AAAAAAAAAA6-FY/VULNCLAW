@@ -76,6 +76,16 @@ def write_partial_snapshot(reason="interrupt", force=False):
     findings = _partial_findings_for_stub()
     if not findings and not force:
         return False
+    # R14（2026-12-16）：partial 快照落盘前同样做确定性去重折叠——
+    # benchmark 墙钟到点走本路径（full 报告未落盘），5039 条同 host 目录
+    # 字典洪水曾原样写入 partial 报告污染 finding_count。fail-soft 同主链。
+    try:
+        from vulnclaw.core.dedupe import deterministic_dedupe as _dd14p
+        _kept, _amb14p = _dd14p(findings)
+        if _kept and len(_kept) < len(findings):
+            findings = _kept
+    except Exception:  # noqa: BLE001 - 折叠失败不得影响 partial 落盘
+        pass
     try:
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -2714,6 +2724,20 @@ async def _phase_persist_json(args, target, report, _ptimer):
             )
     except Exception as _cg_e:  # noqa: BLE001 - Overlapping annotation failure must not interrupt report generation
         logger.debug(f"coverage_gaps 汇总失败（忽略）: {_cg_e}")
+    # —— R14（2026-12-16）：落盘前确定性去重折叠（per-host 目录发现洪水收敛）。
+    # scan 流程 JSON 写入路径不经过 phases_report 的 dedupe 接线 ⇒ 此前 pico 本地题
+    # finding_count ~5000 全是同 host 目录字典逐条洪水。fail-soft：折叠异常不影响落盘。
+    try:
+        if isinstance(report, dict) and report.get('vulnerabilities'):
+            from vulnclaw.core.dedupe import deterministic_dedupe as _dd14
+            _kept, _amb14 = _dd14(report['vulnerabilities'])
+            if len(_kept) < len(report['vulnerabilities']):
+                _pre = len(report['vulnerabilities'])
+                report['vulnerabilities'] = _kept
+                report['dedupe_merged_count'] = _pre - len(_kept)
+                logger.info(f"dedupe: 报告落盘前折叠 {_pre} -> {len(_kept)} 条 finding")
+    except Exception as _dd14_e:  # noqa: BLE001 - 折叠失败不影响报告落盘
+        logger.debug(f"落盘前 dedupe 折叠跳过: {_dd14_e}")
     # If the main product cannot be written, the upper layer must be informed (the original implementation is also running wild and throwing exceptions) ⇒ No silent downgrade.
     from vulnclaw.core.utils import atomic_write_text as _awt
     _awt(json_path, json.dumps(report, indent=2, ensure_ascii=False, default=str))

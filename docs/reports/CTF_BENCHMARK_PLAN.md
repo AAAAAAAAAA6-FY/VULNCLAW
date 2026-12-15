@@ -237,7 +237,7 @@
      "expected_engines": ["cmdi"], "profile": "standard", "confidence": "low"},
     {"id": "natas-32", "platform": "overthewire-natas", "level": 32, "category": "Web Exploitation", "difficulty": "hard", "batch": 0,
      "vuln_type": "lfi_log_poisoning", "entry_url": "http://natas32.natas.labs.overthewire.org/",
-     "auth": {"username": "natas32", "password": "NATAS32_PASSWORD"},
+     "auth": {"username": "natas32", "password": "Rc3837d6qd3KoW0R2IgKssMXRX06btgY"},
      "ground_truth": "Perl LFI + 日志污染 → RCE", "flag_pattern": "natas33 密码",
      "expected_engines": ["lfi"], "profile": "standard", "confidence": "low"},
     {"id": "natas-33", "platform": "overthewire-natas", "level": 33, "category": "Web Exploitation", "difficulty": "hard", "batch": 0,

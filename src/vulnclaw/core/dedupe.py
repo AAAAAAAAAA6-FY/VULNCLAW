@@ -195,6 +195,15 @@ def deterministic_dedupe(findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str,
     if sig_threshold >= 2:
         kept, _sig_folded = _fold_signature_groups(kept, sig_threshold)
         ambiguous.extend(_sig_folded)
+    # 2026-12-16 (R14): 目录发现 per-host 折叠 —— ffuf 目录爆破逐条发射
+    # （type='发现目录: /xxx' 含路径 ⇒ R11/R13 判据键含 type 永不命中），
+    # pico fixture 实测单 host 5039 条洪水。同 host 目录发现条数达阈值时折叠为
+    # 1 条代表项（robots/info 信息类路径优先作代表），明细进 ambiguous
+    # （fold_reason=dir_discovery_cluster）不丢信息。
+    dir_threshold = _dir_fold_threshold()
+    if dir_threshold >= 2:
+        kept, _dir_folded = _fold_dir_discovery(kept, dir_threshold)
+        ambiguous.extend(_dir_folded)
     return kept, ambiguous
 
 
@@ -239,6 +248,110 @@ def _signature_fold_threshold() -> int:
         return int(_settings.dedupe_fold_signature_min_variants or 3)
     except Exception:  # noqa: BLE001 - 配置读取失败按默认开（该开关只影响报告可读性）
         return 3
+
+
+def _dir_fold_threshold() -> int:
+    """目录发现折叠阈值（settings 读取；异常兜底为默认 20，永不影响主流程）。"""
+    try:
+        from vulnclaw.core.settings import settings as _settings
+        if not bool(_settings.dedupe_fold_dir_discovery):
+            return 0
+        return int(_settings.dedupe_fold_dir_min_variants or 20)
+    except Exception:  # noqa: BLE001 - 配置读取失败按默认开（该开关只影响报告可读性）
+        return 20
+
+
+_DIR_TYPE_PREFIX = "发现目录: "
+# rep 偏好关键词：robots/info 等信息类路径优先作代表（判分 loose 别名命中保留 HIT）。
+_DIR_REP_ALIASES = ("robots", "info", "leak", "信息泄露", "敏感", "注释", "exposure", "insufficient")
+
+
+def _fold_dir_discovery(
+    kept: List[Dict[str, Any]], min_variants: int
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """目录发现 per-host 折叠（2026-12-16 R14，pico fixture 5039 条单 host 洪水实证）。
+
+    与 R11/R13 互补：目录爆破 finding 的 type 自带路径（'发现目录: /admin'），
+    任何含 type 的折叠判据都不会命中；同 host 数千条目录条目淹没真漏洞。
+    判据（宁缺勿滥）：type 前缀为 '发现目录: ' 且同 host 条数 >= min_variants
+    （阈值 20 —— 真实小站零影响，fixture 洪水折叠）。
+    折叠产物：代表条目优先选信息类路径（robots/info/leak…，保判分 HIT 别名），
+    否则强度最高；代表挂 folded_paths（有序去重全路径清单）与 folded_count；
+    整簇进 ambiguous（fold_reason=dir_discovery_cluster）供报告层与人工复核备查。
+    """
+    clusters: Dict[str, List[Dict[str, Any]]] = {}
+    for f in kept:
+        if not isinstance(f, dict):
+            continue
+        vtype = _norm_text(f.get("type"))
+        if not vtype.startswith(_DIR_TYPE_PREFIX):
+            continue
+        try:
+            purl = urlparse(str(f.get("url") or ""))
+        except Exception:  # noqa: BLE001
+            continue
+        if not purl.scheme:
+            continue
+        host = purl.netloc.lower()
+        clusters.setdefault(host, []).append(f)
+
+    folded_groups: List[Dict[str, Any]] = []
+    rep_for_host: Dict[str, Dict[str, Any]] = {}
+    for host, items in clusters.items():
+        if len(items) < max(2, min_variants):
+            continue
+
+        def _rep_key(i: Dict[str, Any]) -> Tuple[int, int, int, int, float]:
+            # 信息类路径优先（robots/info/leak… 判分 loose 别名），其次实锤/强度
+            alias = 1 if any(a in str(i.get("type") or "").lower()
+                             or a in str(i.get("url") or "").lower()
+                             for a in _DIR_REP_ALIASES) else 0
+            verified = 1 if i.get("verified") else 0
+            sev, ver, conf = _strength(i)
+            return (alias, verified, sev, ver, conf)
+
+        rep = items[0]
+        best = _rep_key(rep)
+        for i in items[1:]:
+            k = _rep_key(i)
+            if k > best:
+                best = k
+                rep = i
+        rep_for_host[host] = rep
+        folded_paths = sorted({
+            urlparse(str(i.get("url") or "")).path
+            for i in items
+            if urlparse(str(i.get("url") or "")).path
+        })
+        rep.setdefault("folded_paths", folded_paths)
+        rep.setdefault("folded_count", len(items))
+        folded_groups.append({
+            "location": host,
+            "type": _DIR_TYPE_PREFIX.strip(),
+            "count": len(items),
+            "folded_paths": folded_paths,
+            "fold_reason": "dir_discovery_cluster",
+            "representative": {"url": rep.get("url"), "type": rep.get("type")},
+            "candidates": [
+                {"id": i.get("finding_id") or i.get("url"), "url": i.get("url"),
+                 "type": i.get("type"), "severity": i.get("severity"),
+                 "verdict": i.get("verdict"), "verified": i.get("verified")}
+                for i in items
+            ],
+        })
+    if not folded_groups:
+        return kept, []
+    # 保留代表（信息类优先），剔除同 host 其余目录条目
+    drop_ids = set()
+    for host, items in clusters.items():
+        rep = rep_for_host.get(host)
+        if rep is None:
+            continue
+        for i in items:
+            if i is not rep:
+                drop_ids.add(id(i))
+    out = [f for f in kept if id(f) not in drop_ids]
+    return out, folded_groups
 
 
 def _fold_signature_groups(
@@ -436,4 +549,5 @@ def _fold_path_variants(
 
 __all__ = ["findings_fingerprint", "deterministic_dedupe", "merge_llm_verdict",
            "_fold_threshold", "_fold_path_variants",
-           "_signature_fold_threshold", "_fold_signature_groups"]
+           "_signature_fold_threshold", "_fold_signature_groups",
+           "_dir_fold_threshold", "_fold_dir_discovery"]

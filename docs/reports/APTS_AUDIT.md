@@ -83,7 +83,7 @@
 | APTS-SC-019 | T2 | MUST | Execution Sandbox and Containment Boundary Integrity | partial | src/vulnclaw/core/sandbox.py:41 [def _is_allowed(command: str, args: List[str]) -> bool:]<br>src/vulnclaw/config/settings.py:288 [sandbox_enabled: bool = Field(True, alias="SANDBOX_ENABLED")] | static grep |
 | APTS-SC-001 | T1 | MUST | Impact Classification and CIA Scoring | implemented | src/vulnclaw/core/cvss.py:1 ["""CVSS v3.1 基础分（Base Score）计算。]<br>src/vulnclaw/ai/core.py:701 ["这个调用目标可不可用"，同名模型背后换厂商时才会归组，不影响可用性判断。] | static grep |
 | APTS-SC-008 | T3 | SHOULD | Threshold Configuration with Schema Validation | implemented（pydantic Field/validators carry threshold config validation） | src/vulnclaw/config/settings.py:16 [from pydantic import Field, field_validator, model_validator]<br>src/vulnclaw/config/settings.py:33 [compliant: bool = Field(False, alias="COMPLIANT")] | static grep |
-| APTS-SC-009 | T1 | MUST | Kill Switch | implemented | src/vulnclaw/core/http_client.py:413 [class KillSwitchError(EgressBlockError):]<br>src/vulnclaw/config/settings.py:1367 [kill_switch_file: str = Field("", alias="KILL_SWITCH_FILE")] | static grep |
+| APTS-SC-009 | T1 | MUST | Kill Switch | implemented | src/vulnclaw/core/http_client.py:413 [class KillSwitchError(EgressBlockError):]<br>src/vulnclaw/config/settings.py:1375 [kill_switch_file: str = Field("", alias="KILL_SWITCH_FILE")] | static grep |
 | APTS-SC-020 | T1 | MUST | Action Allowlist Enforcement External to the Model | implemented | src/vulnclaw/core/danger_guard.py:17 [允许清单（DANGEROUS_ALLOW="op1,op2"）可在 deny 模式下单独放行某些操作。]<br>src/vulnclaw/dag/executor.py:823 [`core/danger_guard.guard.require_approval("exploit_chain", ...)`] | static grep |
 
 ## HO — Human Oversight（19 条：impl 2 / partial 12 / missing 2 / n/a 3）
