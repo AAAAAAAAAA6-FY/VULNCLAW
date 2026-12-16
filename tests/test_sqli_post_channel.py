@@ -145,3 +145,31 @@ def test_cmdi_priority_region_has_no_duplicates():
     # 全列表存在 2 条历史重复（;whoami / |whoami 在 Windows 段再出现），属重排前既有状态。
     ps = [p for p, _ in CMDIEngine.payloads[:12]]
     assert len(ps) == len(set(ps)), f"优先区出现重复 payload: {ps}"
+
+# ---- R16x(2026-12-17): cookie 值的 URL 编码剥离 ----
+def test_b64_from_cookie_handles_url_encoding():
+    """服务端 Set-Cookie 常见 URL 编码（%2F/%3D），旧实现 b64decode(validate=True) 直接抛错。
+
+    实测 natas11: data=EGAgHwQ1...CC0%2FGBlgaVVIJDURDSQ1VRY%3D（旧码解码失败 ⇒ 探针静默跳过）；
+    unquote 后 41B，_infer_xor_key 推出 4 字节 key，明文 {"showpassword":"no",...}。
+    """
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    raw = "EGAgHwQ1IxYYMSQYGSZxTUksPFVHYDEQCC0%2FGBlgaVVIJDURDSQ1VRY%3D"
+    blob = SessionEngine._b64_from_cookie(raw)
+    assert blob is not None and len(blob) == 41
+
+
+def test_b64_from_cookie_rejects_garbage():
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    assert SessionEngine._b64_from_cookie("") is None
+    assert SessionEngine._b64_from_cookie("not base64 !!!") is None
+
+
+def test_session_xor_probe_extracts_key_from_urlencoded_cookie():
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    eng = SessionEngine()
+    blob = SessionEngine._b64_from_cookie("EGAgHwQ1IxYYMSQYGSZxTUksPFVHYDEQCC0%2FGBlgaVVIJDURDSQ1VRY%3D")
+    key = eng._infer_xor_key(blob)
+    assert key, "URL 编码 cookie 应能推断出循环 key"
+    plain = eng._xor_cycle(blob, key).decode("utf-8", "replace")
+    assert "showpassword" in plain

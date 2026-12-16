@@ -16,7 +16,7 @@ import asyncio
 import time
 import base64
 import warnings
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote
 from vulnclaw.core.logger import logger
 from vulnclaw.core.payload_pool import PayloadPool
 from vulnclaw.core.settings import settings
@@ -1566,9 +1566,8 @@ class SessionEngine(BaseEngine):
             cval = cval.split(";")[0].strip()
             if len(cval) < 12 or not cval:
                 continue
-            try:
-                blob = _b64.b64decode(cval, validate=True)
-            except Exception:  # noqa: BLE001
+            blob = self._b64_from_cookie(cval)
+            if not blob:
                 continue
             if len(blob) < 12:
                 continue
@@ -1668,9 +1667,8 @@ class SessionEngine(BaseEngine):
             cval = str(cval).split(";")[0].strip()
             if len(cval) < 24:
                 continue
-            try:
-                blob = base64.b64decode(cval, validate=True)
-            except Exception:  # noqa: BLE001
+            blob = self._b64_from_cookie(cval)
+            if not blob:
                 continue
             for bs in (16, 8):
                 stats = self._ecb_block_stats(blob, bs)
@@ -1853,6 +1851,30 @@ class SessionEngine(BaseEngine):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"ECB oracle v2 探针失败: {e}")
         return out
+
+    @staticmethod
+    def _b64_from_cookie(cval: str) -> Optional[bytes]:
+        """cookie 值 → base64 解码字节（含 URL 编码剥离）。
+
+        R16x(2026-12-17): 服务端 Set-Cookie 的值常经 URL 编码（%2F / %3D / +），
+        旧实现直接 b64decode(validate=True) 会抛 Error ⇒ 探针 continue 静默跳过。
+        实测 natas11: data=EGAgHwQ1...CC0%2FGBlgaVVIJDURDSQ1VRY%3D，旧码解码失败；
+        unquote 后 41B 且 _infer_xor_key 直接推出 4 字节 key kBSw，
+        明文 {"showpassword":"no","bgcolor":"#ffffff"} —— 弱加密 cookie 本应命中却零产出。
+        """
+        raw = str(cval or "").split(";")[0].strip()
+        if not raw:
+            return None
+        cands = [raw]
+        _dec = unquote(raw)
+        if _dec != raw:
+            cands.append(_dec)
+        for cand in cands:
+            try:
+                return base64.b64decode(cand, validate=True)
+            except Exception:  # noqa: BLE001
+                continue
+        return None
 
     def _extract_cookies(self, set_cookie: str) -> Dict[str, str]:
         """逐条取 `name=value`（共享实现，见 core.utils.parse_set_cookie_header）。
