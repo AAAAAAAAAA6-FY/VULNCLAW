@@ -82,3 +82,66 @@ def test_sqli_and_cmdi_helpers_distinct():
     # SQLi 类原有 _extract_form_fields 语义不受影响(auth_bypass 探针仍可用)
     action, fields = e._extract_form_fields(POST_FORM_HTML)
     assert action == "/login.php" and "username" in fields
+
+
+# ---- R16q(2026-12-16): CMDI 强特征探针置顶 + fast_fail 回显族 ----
+def test_cmdi_payloads_strong_markers_first():
+    # 90s 窗口 @2QPS 只够发 ~19 请求 —— 强特征探针(cat/echo)必须在前 10 条内
+    ps = [p for p, _ in CMDIEngine.payloads[:10]]
+    joined = " ".join(ps)
+    assert "cat /etc/passwd" in joined and "echo test" in joined
+
+
+def test_select_fast_fail_probes_echo_family():
+    from vulnclaw.engines.web_injection_engines import select_fast_fail_probes, _CMDI_ECHO_MARKS
+    payloads = [
+        ("x OR 1=1", "布尔"), ("x OR 1=2", "布尔对照"),
+        ("x AND SLEEP(5)", "延时"), ("x AND SLEEP(0)", "对照"),
+        (";cat /etc/passwd", "cat"), (";echo test", "echo"),
+    ]
+    probes = select_fast_fail_probes(payloads, "All")
+    echo_in = [p for p, _ in probes if any(m in p for m in _CMDI_ECHO_MARKS)]
+    assert len(echo_in) >= 1, f"echo 族探针未进快失败组: {probes}"
+
+# ---- R16r/R16s(2026-12-16): 判据前置 + 登录表单识别 ----
+def test_cmd_output_checked_before_waf_heuristic():
+    """强证据(命令输出)必须先于弱证据(正文 WAF 签名)判定，否则会吞掉已到手证据。
+
+    实测 natas9: ;cat /etc/passwd 回显 465KB 字典正文，含 Azure 等英文词 ⇒
+    正文侧 WAF 假阳性 azure_waf ⇒ 走 bypass 分支 continue ⇒ root:x:0:0 被丢弃。
+    """
+    import inspect as _i
+    src = _i.getsource(CMDIEngine.check)
+    i_out = src.find("_has_cmd_output(")
+    i_waf = src.find("detect_waf(")
+    assert i_out != -1 and i_waf != -1
+    assert i_out < i_waf, "命令输出判据必须排在 WAF 启发式之前"
+
+
+def test_sql_error_checked_before_waf_heuristic():
+    import inspect as _i
+    src = _i.getsource(SQLiEngine.check)
+    i_err = src.find("_matched_sql_error_phrases(")
+    i_waf = src.find("detect_waf(")
+    assert i_err != -1 and i_waf != -1
+    assert i_err < i_waf, "SQL 报错判据必须排在 WAF 启发式之前"
+
+
+def test_login_form_without_type_password_is_detected():
+    """natas14 登录框是 <input name="password">（无 type 属性），旧判据漏检。"""
+    html = ('<form action="index.php" method="POST">Username: <input name="username"><br>'
+            'Password: <input name="password"><br>'
+            '<input type="submit" value="Login" /></form>')
+    assert SQLiEngine()._looks_like_login_form(html) is True
+
+
+def test_authbypass_fail_words_cover_denied():
+    assert "denied" in SQLiEngine._AUTHBYPASS_FAIL_WORDS
+    assert "forbidden" in SQLiEngine._AUTHBYPASS_FAIL_WORDS
+
+
+def test_cmdi_priority_region_has_no_duplicates():
+    # 优先区（前 12 条）必须无重复 —— 90s 窗口 @2QPS 下每一条请求都稀缺。
+    # 全列表存在 2 条历史重复（;whoami / |whoami 在 Windows 段再出现），属重排前既有状态。
+    ps = [p for p, _ in CMDIEngine.payloads[:12]]
+    assert len(ps) == len(set(ps)), f"优先区出现重复 payload: {ps}"
