@@ -173,3 +173,27 @@ def test_session_xor_probe_extracts_key_from_urlencoded_cookie():
     assert key, "URL 编码 cookie 应能推断出循环 key"
     plain = eng._xor_cycle(blob, key).decode("utf-8", "replace")
     assert "showpassword" in plain
+
+# ---- R16ab(2026-12-17): Referer 门禁差异（natas4） ----
+def test_extract_expected_referer():
+    from vulnclaw.engines.ua_gate_engine import extract_expected_referer
+    body = ('Access disallowed. You are visiting from "" while authorized users '
+            'should come only from "http://natas5.natas.labs.overthewire.org/"')
+    assert extract_expected_referer(body) == "http://natas5.natas.labs.overthewire.org/"
+    assert extract_expected_referer("<html>normal page</html>") is None
+
+
+def test_decide_referer_gate_deny_gone():
+    from vulnclaw.engines.ua_gate_engine import decide_referer_gate
+    base = (200, "Access disallowed. You are visiting from \"\"")
+    var = (200, "Access granted. The password for natas5 is XYZ")
+    hit = decide_referer_gate(base, var)
+    assert hit and hit["signal"] == "deny_gone"
+
+
+def test_decide_referer_gate_no_false_positive():
+    from vulnclaw.engines.ua_gate_engine import decide_referer_gate
+    same = (200, "Access granted to the public page")
+    assert decide_referer_gate(same, same) is None
+    plain = (200, "<html>hello world</html>")
+    assert decide_referer_gate(plain, (200, "<html>hello world!</html>")) is None

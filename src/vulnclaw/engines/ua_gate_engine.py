@@ -46,6 +46,61 @@ _BASELINE_LEN_CAP = 4096
 # 长度比阈值：特权 UA 响应至少是基线的 3 倍长才算跃迁。
 _LEN_RATIO = 3.0
 
+# ------------------------------------------------------------------
+# R16ab(2026-12-17): Referer 门禁差异（auth_bypass_header 家族的另一半）。
+#
+# 实测 natas4: 基线 Access disallowed. You are visiting from "" while authorized
+# users should come only from "http://natas5.natas.labs.overthewire.org/"；
+# 带该 Referer 后 Access granted（962B vs 1060B）。引擎族此前只有 Host 头注入
+# 与 UA 门禁，**Referer 位完全无探针** ⇒ natas4 永久 MISS。
+#
+# 判据（三者满足其一，均为纯函数）：
+#   1. 拒绝话术消失（基线含 deny，变体不含）；
+#   2. 放行话术新出现（grant 基线无、变体有）；
+#   3. 长度跃迁（变体比基线长 > ratio 且基线 < cap，防大页噪声）。
+# 期望 Referer 从拒绝文案里提取（should come only from "URL"），提取不到时
+# 退回同源自指 Referer（真实浏览器点内链的行为）。
+# ------------------------------------------------------------------
+_REFERER_DENY_RE = re.compile(
+    r"(?:access[\s_]*disallowed|access[\s_]*denied|forbidden|not[\s_]*authori[sz]ed"
+    r"|invalid[\s_]*referer|referer[\s_]*(?:check|required|missing))",
+    re.IGNORECASE,
+)
+_REFERER_GRANT_RE = re.compile(
+    r"(?:access[\s_]*granted|welcome[\s_,:]*admin|authorized|granted)",
+    re.IGNORECASE,
+)
+_EXPECTED_REFERER_RE = re.compile(
+    r"(?:should[\s_]*come[\s_]*only[\s_]*from|expected[\s_]*referer|referer)"
+    r"[^\"\']*[\"\'](https?://[^\"\'\s]+)[\"\']",
+    re.IGNORECASE,
+)
+
+
+def extract_expected_referer(body: str) -> Optional[str]:
+    """从拒绝文案里提取期望 Referer（如 should come only from "http://..."）。"""
+    if not body or not isinstance(body, str):
+        return None
+    m = _EXPECTED_REFERER_RE.search(body)
+    return m.group(1) if m else None
+
+
+def decide_referer_gate(baseline: Tuple[int, str], variant: Tuple[int, str]) -> Optional[Dict]:
+    """纯函数判据：基线响应 vs 带 Referer 响应 → 门禁差异（None=无发现）。"""
+    b_status, b_body = baseline
+    v_status, v_body = variant
+    b_body = b_body if isinstance(b_body, str) else ""
+    v_body = v_body if isinstance(v_body, str) else ""
+    b_deny = bool(_REFERER_DENY_RE.search(b_body))
+    v_deny = bool(_REFERER_DENY_RE.search(v_body))
+    if b_deny and not v_deny:
+        return {"signal": "deny_gone", "baseline": b_status, "variant": v_status}
+    if b_deny and _REFERER_GRANT_RE.search(v_body) and not _REFERER_GRANT_RE.search(b_body):
+        return {"signal": "grant_phrase", "baseline": b_status, "variant": v_status}
+    if b_body and len(b_body) < _BASELINE_LEN_CAP and len(v_body) > len(b_body) * _LEN_RATIO:
+        return {"signal": "length", "baseline": b_status, "variant": v_status}
+    return None
+
 # 敏感令牌模式：flag 形态（picoCTF{}/flag{}/FLAG{}）。
 _FLAG_RE = re.compile(r"(?:picoCTF|FLAG|flag)\{[^}\n]{4,}\}")
 
@@ -138,8 +193,53 @@ class UAGateEngine(BaseEngine):
                         "ua_label": ua_label,
                         "ua_signal": hit["signal"],
                     }
+            # R16ab: UA 无差异时补试 Referer 门禁（auth_bypass_header 家族另一半）。
+            _ref = await self._probe_referer_gate(url, baseline, session)
+            if _ref:
+                return _ref
             return None
         except Exception:  # noqa: BLE001 - 引擎级失败隔离
+            return None
+
+    async def _probe_referer_gate(self, url: str, baseline: Tuple[int, str], session) -> Optional[Dict]:
+        """R16ab: Referer 门禁差异探针（natas4 形态）。
+
+        期望值优先取拒绝文案里的 should come only from "URL"，
+        提取不到时退回同源自指 Referer（真实浏览器点击内链的行为）。
+        """
+        try:
+            _expected = extract_expected_referer(baseline[1] if isinstance(baseline[1], str) else "")
+            if not _expected:
+                from urllib.parse import urlsplit as _us
+                _p = _us(url)
+                _expected = f"{_p.scheme}://{_p.netloc}/"
+            _resp = await async_get(
+                url, session=session, headers={"Referer": _expected},
+                timeout=8, no_dedup=True,
+            )
+            if not isinstance(_resp, tuple) or len(_resp) < 2:
+                return None
+            _hit = decide_referer_gate(
+                baseline, (_resp[0], _resp[1] if isinstance(_resp[1], str) else ""),
+            )
+            if not _hit:
+                return None
+            return {
+                "url": url,
+                "type": "Referer 门禁差异",
+                "severity": "Medium",
+                "engine_confidence": "中",
+                "confidence": "medium",
+                "evidence": (
+                    f"带 Referer: {_expected} 后响应跃迁（{_hit['signal']}）："
+                    f"基线 HTTP {_hit['baseline']} → 带 Referer HTTP {_hit['variant']}；"
+                    f"服务端以 Referer 作为访问控制依据"
+                ),
+                "referer_expected": _expected,
+                "referer_signal": _hit["signal"],
+                "weak_crypto": False,
+            }
+        except Exception:  # noqa: BLE001 - 探针失败隔离
             return None
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
@@ -194,6 +294,11 @@ class UAGateEngine(BaseEngine):
                             "ua_signal": hit["signal"],
                         })
                         break
+                # R16ab: UA 无差异时补试 Referer 门禁（目标级同样要覆盖）。
+                if not any(f.get("url") == url for f in findings):
+                    _ref = await self._probe_referer_gate(url, baseline, session)
+                    if _ref:
+                        findings.append(_ref)
             except Exception:  # noqa: BLE001 - 单端点失败不影响其余端点
                 continue
         try:
