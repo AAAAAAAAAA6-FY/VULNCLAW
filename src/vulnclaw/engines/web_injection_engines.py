@@ -2901,7 +2901,10 @@ class SSTIEngine(BaseEngine):
                         return bypass_result
                     continue
 
-                waf_type = await self.detect_waf(text)
+                # R16t(2026-12-16): 与 CMDI/SQLi 同源 —— 期望值回显（强证据）命中时，
+                # 不再跑正文侧 WAF 签名（弱证据）分支，避免弱证据把强证据 continue 掉。
+                _evidence_ready = expected in text and len(text) < 10000
+                waf_type = None if _evidence_ready else await self.detect_waf(text)
                 if waf_type:
                     self.log_debug(f"检测到 WAF ({waf_type})，尝试绕过...")
                     bypass_result = await self.try_waf_bypass(
@@ -3368,7 +3371,9 @@ class NoSQLEngine(BaseEngine):
                         break
                     continue
 
-                waf_type = await self.detect_waf(attack_text)
+                # R16t(2026-12-16): 报错特征（强证据）存在时不跑正文侧 WAF 签名（弱证据）分支。
+                _evidence_ready = self._has_nosql_error(attack_text)
+                waf_type = None if _evidence_ready else await self.detect_waf(attack_text)
                 if waf_type:
                     self.log_debug(f"检测到 WAF ({waf_type})，尝试绕过...")
                     bypass_result = await self.try_waf_bypass(
