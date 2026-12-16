@@ -213,3 +213,26 @@ def test_file_upload_budget_starts_after_discovery():
     i_reset = src.find("_discovery_cost")
     assert i_disc != -1 and i_reset != -1, "预算重起算逻辑缺失"
     assert i_reset > i_disc, "预算重起算必须发生在端点发现之后"
+
+# ---- R16af(2026-12-17): PHP 会话文件注入探针 ----
+def test_session_file_injection_probe_exists():
+    """natas20 形态：POST name="x\nadmin 1" → 会话文件写入 admin 字段。
+
+    实测基线文案是 "Login as an admin to retrieve credentials for natas21"，
+    若用宽泛的 "credentials for" 做放行判据会把基线误判成已放行 ⇒ 探针早退。
+    """
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    assert hasattr(SessionEngine, "_probe_session_file_injection")
+    import inspect as _i
+    src = _i.getsource(SessionEngine.scan)
+    assert "_probe_session_file_injection" in src, "探针未接入 scan 主流程"
+
+
+def test_session_probe_grant_regex_excludes_baseline_phrase():
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    import inspect as _i
+    src = _i.getsource(SessionEngine._probe_session_file_injection)
+    # 放行判据不得含 "credentials for"（基线文案即含该词，会误判早退）
+    grant_line = [l for l in src.splitlines() if "you are an admin" in l]
+    assert grant_line, "放行判据缺失"
+    assert "credentials for" not in grant_line[0], "放行判据不得含基线文案词"
