@@ -727,6 +727,36 @@ class SQLiEngine(BaseEngine):
                 fields.setdefault(name, "probeuser")
         return action, fields
 
+    def _detect_post_form(self, text: str) -> Optional[Tuple[str, Dict[str, str]]]:
+        """A线(2026-12-16): 探测 POST 表单注入位（自包含实现，SQLiEngine）。仅当页面含显式
+        method="post" 的 <form> 时返回 (action, fields)；无 method(HTML 默认 GET)或显式 get
+        均回退原 GET query 通道，避免双发。input 提取跳过 password/submit 字段，hidden 保真。"""
+        if not text or "<form" not in text.lower():
+            return None
+        m_method = re.search(r'<form[^>]*method=["\']?(\w+)', text, re.I)
+        if not m_method or m_method.group(1).lower() != "post":
+            return None
+        m_act = re.search(r'<form[^>]*action=["\']?([^"\' >]+)', text, re.I)
+        action = m_act.group(1) if m_act else ""
+        fields: Dict[str, str] = {}
+        for im in re.finditer(r'<input[^>]*>', text, re.I):
+            tag = im.group(0)
+            nm = re.search(r'name=["\']?([^"\' >]+)', tag, re.I)
+            if not nm:
+                continue
+            low = tag.lower()
+            if 'type="password"' in low or "type='password'" in low or 'type="submit"' in low:
+                continue
+            name = nm.group(1)
+            if 'type="hidden"' in low:
+                hv = re.search(r'value=["\']?([^"\']*)', tag, re.I)
+                fields[name] = hv.group(1) if hv else ""
+            else:
+                fields.setdefault(name, "probeuser")
+        if not fields:
+            return None
+        return action, fields
+
     async def _probe_auth_bypass_login(self, url, param, parsed_query, session, normal_text) -> Optional[Dict]:
         """登录表单双判据: 基线(乱凭证)含失败文案 + 注入响应差分(失败文案消失/成功文案出现)。"""
         if not self._looks_like_login_form(normal_text):
@@ -925,6 +955,15 @@ class SQLiEngine(BaseEngine):
 
         _normal_status, _normal_text = normal_resp[0], normal_resp[1] if normal_resp[1] else ""
 
+        # A线(2026-12-16): POST 表单注入位探测——主循环 payload 历史上只走 build_attack_url(GET query)，
+        # 表单 POST 参数位(natas9/10/14 needle/username)永远探不到。显式 method="post" 的表单
+        # 才进 POST 通道；_post_form 非 None 时主循环改用 async_post 注入 body。
+        _post_form = self._detect_post_form(_normal_text)
+        _post_url = urljoin(url, _post_form[0]) if _post_form and _post_form[0] else (url if _post_form else None)
+        _post_fields = dict(_post_form[1]) if _post_form else None
+        if _post_form:
+            self.log_debug(f"[SQLi] 检测到 POST 表单注入位 action={_post_form[0] or '(self)'} fields={list(_post_fields.keys())}")
+
         # Fingerprint failure only degrades to "All" (larger payload set, criteria unchanged).
         db_type, db_identified = "All", False
         if _budget_left() < _BUDGET_RESERVE_S:
@@ -1066,12 +1105,23 @@ class SQLiEngine(BaseEngine):
             # Need to sleep for 5s, 12s timeout still indicates it's hung ⇒ Retain original judgment.
             _timeout_truncated = timeout < (_base_timeout / 2.0)
 
-            attack_url = build_attack_url(url, param, payload, parsed_query)
+            # A线(2026-12-16): 双通道发送——POST 表单位用 async_post 注入 body(其余字段保真)，
+            # 其余维持原 GET query 通道。判分逻辑(报错/差分/时间盲注/WAF tracker)零改动。
+            if _post_form and _post_url and _post_fields is not None:
+                attack_url = _post_url
+                _post_data = dict(_post_fields)
+                _post_data[param] = payload
+            else:
+                attack_url = build_attack_url(url, param, payload, parsed_query)
+                _post_data = None
 
             try:
                 start_time = time.time()
                 # 5xx indicates an error-based SQL injection signal, not an instantaneous failure; no_retry previously only affected time-based retries ⇒ each error payload is retried 3 times, full SQLi detection accumulates 113s, and after being killed by wait_for(120) in the orchestration layer, it silently returns None. Therefore, injection requests should not be retried (the other half is fixed in `core/scanner.py`'s safe_request).
-                resp = await async_get(attack_url, session=session, timeout=timeout, no_retry=True)
+                if _post_data is not None:
+                    resp = await async_post(attack_url, data=_post_data, session=session, timeout=timeout, no_retry=True)
+                else:
+                    resp = await async_get(attack_url, session=session, timeout=timeout, no_retry=True)
                 elapsed = time.time() - start_time
 
                 if isinstance(resp, tuple) and len(resp) >= 2:
@@ -1715,6 +1765,36 @@ class CMDIEngine(BaseEngine):
         'cannot execute', 'failed to execute',
     ]
 
+    def _detect_post_form(self, text: str) -> Optional[Tuple[str, Dict[str, str]]]:
+        """A线(2026-12-16): 探测 POST 表单注入位（自包含实现，CMDIEngine）。仅当页面含显式
+        method="post" 的 <form> 时返回 (action, fields)；无 method(HTML 默认 GET)或显式 get
+        均回退原 GET query 通道，避免双发。input 提取跳过 password/submit 字段，hidden 保真。"""
+        if not text or "<form" not in text.lower():
+            return None
+        m_method = re.search(r'<form[^>]*method=["\']?(\w+)', text, re.I)
+        if not m_method or m_method.group(1).lower() != "post":
+            return None
+        m_act = re.search(r'<form[^>]*action=["\']?([^"\' >]+)', text, re.I)
+        action = m_act.group(1) if m_act else ""
+        fields: Dict[str, str] = {}
+        for im in re.finditer(r'<input[^>]*>', text, re.I):
+            tag = im.group(0)
+            nm = re.search(r'name=["\']?([^"\' >]+)', tag, re.I)
+            if not nm:
+                continue
+            low = tag.lower()
+            if 'type="password"' in low or "type='password'" in low or 'type="submit"' in low:
+                continue
+            name = nm.group(1)
+            if 'type="hidden"' in low:
+                hv = re.search(r'value=["\']?([^"\']*)', tag, re.I)
+                fields[name] = hv.group(1) if hv else ""
+            else:
+                fields.setdefault(name, "probeuser")
+        if not fields:
+            return None
+        return action, fields
+
     async def check(
         self,
         url: str,
@@ -1754,6 +1834,13 @@ class CMDIEngine(BaseEngine):
         else:
             _normal_status, _normal_text = normal_resp.status, await normal_resp.text()
 
+        # A线(2026-12-16): POST 表单注入位探测——CMDI 主循环 payload 历史只走 GET query，
+        # 表单 POST 参数位(natas9/10 needle)探不到。显式 method="post" 才进 POST 通道。
+        _post_form = self._detect_post_form(_normal_text)
+        _post_url = urljoin(url, _post_form[0]) if _post_form and _post_form[0] else (url if _post_form else None)
+        _post_fields = dict(_post_form[1]) if _post_form else None
+        if _post_form:
+            self.log_debug(f"[CMDI] 检测到 POST 表单注入位 action={_post_form[0] or '(self)'} fields={list(_post_fields.keys())}")
         compliant = kwargs.get('compliant', False)
         is_static = kwargs.get('is_static', False)
         interactsh_domain = kwargs.get('interactsh_domain', None)
@@ -1833,12 +1920,22 @@ class CMDIEngine(BaseEngine):
             # Semantics still apply if truncation is not severe (≥ half of base) ⇒ Retain original judgment.
             _timeout_truncated = req_timeout < (_base_timeout / 2.0)
 
-            attack_url = build_attack_url(url, param, payload, parsed_query)
+            # A线(2026-12-16): 双通道发送——POST 表单位 async_post 注入 body，其余走原 GET。
+            if _post_form and _post_url and _post_fields is not None:
+                attack_url = _post_url
+                _post_data = dict(_post_fields)
+                _post_data[param] = payload
+            else:
+                attack_url = build_attack_url(url, param, payload, parsed_query)
+                _post_data = None
 
             try:
                 start_time = time.time()
                 # ~11s (measured 0.2s timeout ×4 + backoff ≈ 10.9s), 2 payloads take 22s+,
-                attack_resp = await async_get(attack_url, session=session, timeout=req_timeout, no_retry=True)
+                if _post_data is not None:
+                    attack_resp = await async_post(attack_url, data=_post_data, session=session, timeout=req_timeout, no_retry=True)
+                else:
+                    attack_resp = await async_get(attack_url, session=session, timeout=req_timeout, no_retry=True)
                 elapsed = time.time() - start_time
 
                 if isinstance(attack_resp, tuple):
