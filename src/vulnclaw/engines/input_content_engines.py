@@ -989,7 +989,14 @@ class FileUploadEngine(BaseEngine):
              稳定超过 engine_task_timeout_s（默认 90s）⇒ 零 finding。
         """
         findings = []
-        deadline = time.monotonic() + self._budget_seconds()
+        # R16ad(2026-12-17): 预算必须在**端点发现之后**才开始计时。
+        # 实测 natas12 全量扫描: 02:40:31 发现端点 → 02:42:37 「任务时间预算耗尽
+        # (100ms-quantized)，停止后续端点」→ 0 findings。发现阶段本身探 30+ 条
+        # upload 路径 @2QPS 就要 120s+，而 _budget_seconds() = engine_task_timeout_s(90)
+        # × 0.7 = 63s ⇒ 发现一结束就已超预算 ⇒ 上传测试一条都没跑。
+        # 引擎直跑（无外层 90s 截断）能出 15 条 finding，端到端却 0 条，根因即此。
+        _discovery_started = time.monotonic()
+        deadline = _discovery_started + self._budget_seconds()
         # 2026-12-13 (R14-Batch I deadline determinism): deterministic attempt
         # caps (settings.el_max_payload_attempts, shared with EL) bound the
         # endpoints and the test files per endpoint; the wall-clock deadline
@@ -1018,7 +1025,13 @@ class FileUploadEngine(BaseEngine):
             )
             endpoints = endpoints[:self._MAX_UPLOAD_TARGETS]
 
-        logger.info(f"📎 发现 {len(endpoints)} 个文件上传端点")
+        # R16ad: 发现阶段结束后重新起算实测预算（发现是前置探测，不应吃掉执行预算）。
+        _discovery_cost = time.monotonic() - _discovery_started
+        deadline = time.monotonic() + self._budget_seconds()
+        logger.info(
+            f"📎 发现 {len(endpoints)} 个文件上传端点（发现耗时 {_discovery_cost:.1f}s，"
+            f"实测预算重新起算 {self._budget_seconds():.1f}s）"
+        )
 
         for _ep_idx, endpoint in enumerate(endpoints):
             if _attempt_cap > 0 and _ep_idx >= _attempt_cap:

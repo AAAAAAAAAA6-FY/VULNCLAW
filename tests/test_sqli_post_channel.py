@@ -197,3 +197,19 @@ def test_decide_referer_gate_no_false_positive():
     assert decide_referer_gate(same, same) is None
     plain = (200, "<html>hello world</html>")
     assert decide_referer_gate(plain, (200, "<html>hello world!</html>")) is None
+
+# ---- R16ad(2026-12-17): 上传引擎预算必须在发现之后起算 ----
+def test_file_upload_budget_starts_after_discovery():
+    """natas12 端到端 0 findings 的根因：发现阶段吃掉全部预算。
+
+    全量扫描日志实证：02:40:31 发现端点 → 02:42:37「任务时间预算耗尽，停止后续端点」
+    → 0 findings。发现阶段探 30+ 条 upload 路径 @2QPS 需 120s+，
+    而 _budget_seconds() = 90 × 0.7 = 63s ⇒ 发现一结束即超预算。
+    """
+    import inspect as _i
+    from vulnclaw.engines.input_content_engines import FileUploadEngine
+    src = _i.getsource(FileUploadEngine.scan)
+    i_disc = src.find("discover_endpoints(")
+    i_reset = src.find("_discovery_cost")
+    assert i_disc != -1 and i_reset != -1, "预算重起算逻辑缺失"
+    assert i_reset > i_disc, "预算重起算必须发生在端点发现之后"
