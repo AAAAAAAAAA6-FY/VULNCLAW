@@ -419,11 +419,15 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
     # 经典坑；实测 fast 档 75s 硬超时、stdout 恒空、rc=-1）。改为 stdout 落盘 +
     # capture=False + 主动轮询 asyncio.Process.returncode（_FixtureProc 同款适配）。
     # stdout/stderr 合并写 scanner_stdout.log，扫描完成后再读回判分。
+    # R16u(2026-12-16): 1500s 墙钟对 2QPS 限速 + 180+ 待执行任务的题目不够 ——
+    # 实测 natas-9 在 1440s 时队列仍 pending=182，报告生成阶段从未到达 ⇒ 0 报告 ⇒ 误判 MISS。
+    # 改为 env 可调（CTF_BENCH_TIMEOUT_S），默认仍 1500 保持既有口径不变。
+    _scan_timeout_s = int(os.environ.get("CTF_BENCH_TIMEOUT_S") or 1500)
     async def _scan():
         result = await run_tool(
             "__ctf_scanner__",
             args=cmd,
-            timeout=1500,
+            timeout=_scan_timeout_s,
             cwd=str(PROJECT_ROOT),
             env=child_env,
             stdout_path=str(scan_dir / "scanner_stdout.log"),
@@ -433,7 +437,7 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
         if proc is None:
             return {"timeout": False, "returncode": -1, "success": False,
                     "stdout": "", "stderr": "no process handle from passthrough"}
-        deadline = time.time() + 1500
+        deadline = time.time() + _scan_timeout_s
         import asyncio as _aio
         while time.time() < deadline:
             if getattr(proc, "returncode", None) is not None:
@@ -472,7 +476,8 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
     cands = sorted(REPORTS_DIR.glob(f"report_*{prefix}*.json"), key=lambda p: p.stat().st_mtime)
     cands = [c for c in cands if c.stat().st_mtime >= t0 - 5]
     if not cands:
-        _why = "scanner timeout 1500s 且" if _timed_out else f"scanner rc={proc_returncode},"
+        _why = (f"scanner timeout {_scan_timeout_s}s 且" if _timed_out
+                else f"scanner rc={proc_returncode},")
         return None, (f"{_why} no report matched prefix={prefix} "
                       f"(见 {scan_dir / 'scanner_stdout.log'} 尾部)"), time.time() - t0
     return cands[-1], "", time.time() - t0
