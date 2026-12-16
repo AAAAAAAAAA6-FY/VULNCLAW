@@ -379,14 +379,45 @@ def _target_host(ch: dict) -> str:
     return urllib.request.urlparse(ch["entry_url"]).hostname or ""
 
 
-def _expected_report_prefix(ch: dict) -> str:
-    """报告文件名模式 report_<safe_target>_...：用 target host:port 交叉锁定本题报告，
-    防止并行/残留报告串题。2026-10-18 烟测实测第二坑：只用 host 时，本机其它在跑的
-    扫描（如 127.0.0.1:8090）产出的报告同 host 同窗口，被误拾给本题判分
-    （pico-inspect-html 拿到 8090 的 20 条 findings）。netloc 带端口后天然区分。"""
+def _scanner_safe_target(authed_url: str) -> str:
+    """复刻 scan_runner._phase_persist_json 的文件名安全化规则（R16y 2026-12-17）。
+
+    扫描器侧：re.sub(r"[^a-zA-Z0-9]", "_", target)，>80 字符时截到 69 + "_" + sha1[:10]。
+    基准侧旧实现只取 netloc 前 50 字符 —— 带长凭据的题（natas14 的
+    http___natas14_A0xXu2x9FW...）实际文件名被截断成
+    report_http___natas14_..._natas14_natas_labs_ov_9d7c88d8f2_...，
+    natas14_natas_labs_overthewire_org 这个前缀永远不出现 ⇒ glob 落空 ⇒
+    误判 no report matched ⇒ MISS(finding 0)。实测 natas14 01:16 写出了完整报告却被丢弃。
+    """
+    import hashlib
+    raw = re.sub(r"[^a-zA-Z0-9]", "_", str(authed_url or ""))
+    if len(raw) > 80:
+        return raw[:69] + "_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
+    return raw
+
+
+def _expected_report_prefixes(ch: dict) -> list:
+    """报告文件名候选前缀（多候选 OR）：host:port 口径 + 扫描器实际 safe_target 口径。
+
+    两个都必须试：前者用于同 host 多实例的交叉锁定（历史防串题设计），
+    后者保证长凭据目标的文件名能被正确还原（R16y 修复）。"""
     u = urllib.request.urlparse(ch["entry_url"])
     netloc = u.netloc or u.hostname or ""
-    return re.sub(r"[^A-Za-z0-9]+", "_", netloc)[:50].strip("_").lower()
+    out = [re.sub(r"[^A-Za-z0-9]+", "_", netloc)[:50].strip("_").lower()]
+    try:
+        _st = _scanner_safe_target(_authed_url(ch))
+        for _cand in (_st, (_st[:69] if _st and len(_st) > 69 else "")):
+            if _cand and _cand not in out:
+                out.append(_cand)
+    except Exception:  # noqa: BLE001 - 候选构造失败时退回旧口径，不影响主流程
+        pass
+    return [p for p in out if p]
+
+
+def _expected_report_prefix(ch: dict) -> str:
+    """兼容壳：返回首选前缀（旧调用点保留）。"""
+    _cands = _expected_report_prefixes(ch)
+    return _cands[0] if _cands else ""
 
 
 def run_scanner(ch: dict, scan_dir: Path, t0: float):
@@ -472,13 +503,18 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
     proc_returncode = int(result.get("returncode") or 0)
 
     time.sleep(1.0)
-    prefix = _expected_report_prefix(ch)
-    cands = sorted(REPORTS_DIR.glob(f"report_*{prefix}*.json"), key=lambda p: p.stat().st_mtime)
+    # R16y(2026-12-17): 多候选前缀 OR —— 长凭据目标的文件名会被扫描器截断+哈希，
+    # 旧的单候选（netloc 前 50 字符）永远匹配不到，报告写出也被判 no report matched。
+    prefixes = _expected_report_prefixes(ch)
+    cands = []
+    for prefix in prefixes:
+        cands.extend(REPORTS_DIR.glob(f"report_*{prefix}*.json"))
+    cands = sorted({p for p in cands}, key=lambda p: p.stat().st_mtime)
     cands = [c for c in cands if c.stat().st_mtime >= t0 - 5]
     if not cands:
         _why = (f"scanner timeout {_scan_timeout_s}s 且" if _timed_out
                 else f"scanner rc={proc_returncode},")
-        return None, (f"{_why} no report matched prefix={prefix} "
+        return None, (f"{_why} no report matched prefixes={prefixes} "
                       f"(见 {scan_dir / 'scanner_stdout.log'} 尾部)"), time.time() - t0
     return cands[-1], "", time.time() - t0
 
@@ -577,8 +613,19 @@ def score(ch: dict, report_path):
             out["confirms"] += 1
         vt_norm = vtype.lower().replace("_", "").replace("-", "")
         loose = any(a.lower() in vt_norm for a in aliases) or vt_l in vt_norm
-        strict = loose and (entry in vurl or entry in vdetail
-                            or any(s.lower() in vurl or s.lower() in vdetail for s in segs))
+        # R16y(2026-12-17): 报告里的 url 常把 Basic 凭据写进 netloc
+        # （http://natas14:PASSWORD@host/index.php），而 entry 已被 `.split("?")[0]` 去掉
+        # 凭据之外的部分不匹配 ⇒ strict=False。实测 natas14 认证绕过命中却只判 LOOSE。
+        # 比对前统一剥离 user:pass@，两侧归一化后再做包含判断。
+        def _strip_cred(s: str) -> str:
+            return re.sub(r"//[^/@]+@", "//", str(s or ""))
+
+        _vurl_c = _strip_cred(vurl)
+        _vdetail_c = _strip_cred(vdetail)
+        _entry_c = _strip_cred(entry)
+        strict = loose and (_entry_c in _vurl_c or _entry_c in _vdetail_c
+                            or any(_strip_cred(s).lower() in _vurl_c
+                                   or _strip_cred(s).lower() in _vdetail_c for s in segs))
         # 内容级判据（2026-11-29 任务D）：type/url/detail/evidence 原文（不经 lower()，
         # picoCTF{ 大小写敏感）逐条对 ANSWER_KEYS 匹配：required 任一命中 -> 宽松，
         # strict_patterns 也命中 -> 严格。与上方类型口径 OR 关系，不影响原逻辑。
