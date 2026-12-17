@@ -528,6 +528,10 @@ _TYPE_ALIASES = {
     "source_code_leak": ("源码", "source", "git", "backup"),
     "sqli": ("sql", "注入"),
     "sqli_blind": ("sql", "注入", "blind", "盲"),
+    # 2026-12-17 (R16an): natas-27（SQL 截断）此前**没有别名** ⇒ 类型口径必漏。
+    # 引擎真阳性证据（needs_review jsonl）：type="表单POST注入-疑似"（含「注入」），
+    # url=http://natas27:mj2mBEP...@natas27.natas.labs.overthewire.org/index.php → 剔除凭据后仍以 entry 为前缀 ⇒ 严格也命中。
+    "sqli_truncation": ("sql", "注入", "截断", "truncation"),
     "cmdi": ("命令", "command", "rce", "exec"),
     "cmdi_blind": ("命令", "command", "blind"),
     "lfi": ("文件包含", "lfi", "traversal", "路径", "file"),

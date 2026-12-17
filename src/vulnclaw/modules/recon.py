@@ -1270,13 +1270,52 @@ def brute_force_subdomains(domain: str, wordlist: str = "subdomains_top5000.txt"
             audit_suppressed()
         return None
 
-    max_workers = min(MAX_THREADS // 2, 10)
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(check, sub) for sub in subs]
-        for future in concurrent.futures.as_completed(futures):
-            res = future.result()
-            if res:
-                found.append(res)
+    # 2026-12-17 (R16an 真缺陷修复): DNS 爆破必须自有硬上限 + 可中断。
+    # 旧实现（`with ThreadPoolExecutor(...)`）有两个真缺陷：
+    #   ① `with` 退出时 shutdown(wait=True) 等**全部**已提交 future（最多 500 条），
+    #     而外层 asyncio.wait_for(..., timeout=settings.recon_dns_brute_wait_s) 只取消 await、
+    #     **杀不掉线程池** ⇒ faulthandler 实证：wait_for 已超时 200s 后仍有 DNS 线程
+    #     停在 dns/query.py:receive_udp（dnspython 查询偶发无限挂起），线程非 daemon ⇒ 进程收尾被拖住
+    #     （12-17 natas-13 复跑 7423s 不退出即此因）。
+    #   ② max_workers = min(MAX_THREADS // 2, 10)，而 MAX_THREADS=settings.max_concurrent 默认 3 ⇒ 3//2=1
+    #     ⇒ 单 worker 串行跑 500 条，墙钟被放大一个数量级。
+    # 修法：① 自建 **daemon 线程池**（挂死的 DNS 查询不得拖住进程退出）；
+    #       ② worker 数下限 4；③ 复用 settings.recon_dns_brute_wait_s 作**硬截止**，
+    #          与外层 wait_for 同口径（不新增配置项 ⇒ 不产生死配置）。
+    import queue as _q_mod
+    import threading as _t_mod
+
+    _deadline = time.time() + float(settings.recon_dns_brute_wait_s or 100.0)
+    max_workers = max(4, min(MAX_THREADS // 2, 10))
+    _lock = _t_mod.Lock()
+    _stop = [False]
+    _work = _q_mod.Queue()
+    for _sub in subs:
+        _work.put(_sub)
+
+    def _worker():
+        while True:
+            if _stop[0] or time.time() >= _deadline:
+                return
+            try:
+                _sub = _work.get_nowait()
+            except _q_mod.Empty:
+                return
+            try:
+                _res = check(_sub)
+            except Exception:  # noqa: BLE001 - 单条查询失败不得拖整池
+                _res = None
+            if _res:
+                with _lock:
+                    found.append(_res)
+
+    _threads = [_t_mod.Thread(target=_worker, name='dns-brute', daemon=True)
+                for _ in range(max_workers)]
+    for _t in _threads:
+        _t.start()
+    for _t in _threads:
+        _t.join(timeout=max(0.5, _deadline - time.time()))
+    _stop[0] = True
 
     logger.info(f"DNS 爆破完成，命中 {len(found)} 个")
     return found
