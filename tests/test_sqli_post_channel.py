@@ -236,3 +236,18 @@ def test_session_probe_grant_regex_excludes_baseline_phrase():
     grant_line = [l for l in src.splitlines() if "you are an admin" in l]
     assert grant_line, "放行判据缺失"
     assert "credentials for" not in grant_line[0], "放行判据不得含基线文案词"
+
+# ---- R16af-fix(2026-12-17): 会话注入探针必须与前置探针顺序解耦 ----
+def test_session_injection_probe_clears_cookies_first():
+    """scan 内先跑的固定/类型混淆探针可能把会话写成 admin ⇒ 基线 GET 直接放行 ⇒
+    探针的「基线已放行则早退」会误判成无需探测而返回 0 findings。
+
+    实测: 独立调用稳定 1 finding；scan 内偶发 0。修法 = 探前 clear_domain。
+    """
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    import inspect as _i
+    src = _i.getsource(SessionEngine._probe_session_file_injection)
+    i_clear = src.find("clear_domain")
+    i_base = src.find("_base = await async_get")
+    assert i_clear != -1, "缺少 clear_domain 清 cookie"
+    assert i_base != -1 and i_clear < i_base, "清 cookie 必须发生在基线 GET 之前"

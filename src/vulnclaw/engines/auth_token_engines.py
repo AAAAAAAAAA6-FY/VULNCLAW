@@ -1486,6 +1486,17 @@ class SessionEngine(BaseEngine):
                 ("x\nadmin true", "换行+admin true"),
                 ("x\nrole|admin", "换行+role|admin"),
             )
+            # R16af-fix(2026-12-17): 先清掉目标域 cookie 再探，否则**顺序依赖**：
+            # 同一 session 上先跑过的固定/类型混淆探针可能已把会话写成 admin，
+            # 此时基线 GET 直接返回放行话术 ⇒ 下面 `基线已放行则早退` 会误判成
+            # 「无需探测」而返回 0 findings（实测 scan 内偶发 0，独立调用稳定 1）。
+            try:
+                from urllib.parse import urlsplit as _us2
+                _host2 = _us2(target).hostname or ""
+                if _host2 and hasattr(session, "cookie_jar"):
+                    session.cookie_jar.clear_domain(_host2)
+            except Exception:  # noqa: BLE001 - 清 cookie 失败不阻断探测
+                pass
             _base = await async_get(target, session=session, timeout=8)
             _base_text = _base[1] if isinstance(_base, tuple) and len(_base) > 1 else ""
             if not isinstance(_base_text, str) or _GRANT.search(_base_text):
