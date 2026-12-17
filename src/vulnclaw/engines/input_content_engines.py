@@ -1364,15 +1364,37 @@ class InfoLeakEngine(BaseEngine):
 
         paths_to_scan = list(self.SENSITIVE_PATHS[:max_paths])
 
+        # 2026-12-18 (R16ao): origin（scheme://netloc）—— 目录列表类路径的拼接基准。
+        try:
+            _tp0 = _urlparse_url(base_url)
+            _origin = (f"{_tp0.scheme}://{_tp0.netloc}" if (_tp0.scheme and _tp0.netloc) else base_url)
+        except Exception:  # noqa: BLE001 - 解析失败退回 base_url
+            _origin = base_url
+
+        # 目录类路径（尾斜杠形式）—— 它们的语义是「目录自身」，
+        # 必须挂 origin；其余文件路径保持 legacy base+path。
+        _DIR_LIKE = ("/files/", "/media/", "/uploads/", "/download/", "/static/",
+                     "/public/", "/content/", "/storage/", "/assets/", "/images/",
+                     "/css/", "/js/", "/admin/")
+
+        def _dir_like_path(p: str) -> bool:
+            return any(str(p or "").rstrip("/").endswith(d.rstrip("/")) for d in _DIR_LIKE)
+
         _self_url = ""
         _self_path = ""
+        # 2026-12-18 (R16ao): target 自身路径与清单的匹配必须去尾斜杠。
+        # 旧口径 _cand & (set(SENSITIVE_PATHS) | ...) 里 SENSITIVE_PATHS 写的是
+        # "/files/"（带斜杠），而 target 解析出的是 "/files"（无斜杠）⇒ 集合交为空⇒
+        # 「目标自身即待检敏感文件」的直检分支永远不触发 ⇒ natas-2（/files/ 目录列表）
+        # 永远检不出目录列举（实测 InfoLeakEngine 直跑只报 Server 头版本泄露）。
         try:
             _tp = _urlparse_url(base_url)
             _tpath = (_tp.path or "")
             if _tp.scheme and _tp.netloc and _tpath.strip("/"):
                 _norm_tpath = _tpath if _tpath.startswith("/") else f"/{_tpath}"
-                _cand = {_norm_tpath, _norm_tpath.rstrip("/")}
-                if _cand & (set(self.SENSITIVE_PATHS) | set(self.HIGH_RISK_PATHS)):
+                _cand = {_norm_tpath.rstrip("/"), _norm_tpath}
+                _known = {x.rstrip("/") for x in (set(self.SENSITIVE_PATHS) | set(self.HIGH_RISK_PATHS))}
+                if _cand & _known:
                     _self_path = _norm_tpath
                     _self_origin = f"{_tp.scheme}://{_tp.netloc}"
                     _self_url = _self_origin + _norm_tpath
@@ -1428,7 +1450,10 @@ class InfoLeakEngine(BaseEngine):
                 # Must be mounted to **origin root**, not the parent directory – otherwise /.aws/credentials will be concatenated
                 test_url = _self_origin + path
             else:
-                test_url = base_url + path
+                # 2026-12-18 (R16ao): 目录列表类路径（SENSITIVE_PATHS 里的 "/files/"、"/media/" 等）
+                # 必须挂 **origin**，否则拼出 http://host/files/files/ 这类错误 URL。
+                # 其余路径保持 legacy base_url + path（现有监护测试盖证语义）。
+                test_url = (_origin + path) if _dir_like_path(path) else (base_url + path)
             _sp = _self_path if (_self_url and path == _self_url) else path
             try:
                 resp = await async_get(test_url, session=session, timeout=5)
