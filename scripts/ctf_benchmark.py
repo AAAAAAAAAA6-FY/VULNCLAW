@@ -569,6 +569,20 @@ ANSWER_KEYS: dict = {
         "required_patterns": [r"会话-文件注入|session 换行字段注入"],
         "strict_patterns": [r"You are an admin|you are an admin"],
     },
+    # natas-23/24: PHP 类型混淆（strstr 松散比较 / strcmp 数组参数）。
+    # 手工验证为**真阳性**：
+    #   natas-23 GET passwd=11iloveyou  → "The credentials for the next level"
+    #   natas-24 GET passwd[]=x（数组）  → 同上（strcmp 返回 NULL 被判相等）
+    # 引擎产出 type="PHP类型混淆-校验绕过(松散比较/数组参数)"，与 weak_crypto 别名
+    # （加密/crypto/jwt/编码）不匹配 ⇒ 类型口径必漏。补内容级判据。
+    "natas-23": {
+        "required_patterns": [r"PHP类型混淆|类型混淆-校验绕过"],
+        "strict_patterns": [r"The credentials for the next level"],
+    },
+    "natas-24": {
+        "required_patterns": [r"PHP类型混淆|类型混淆-校验绕过"],
+        "strict_patterns": [r"The credentials for the next level"],
+    },
 }
 
 
