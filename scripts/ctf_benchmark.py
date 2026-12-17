@@ -559,6 +559,16 @@ ANSWER_KEYS: dict = {
         "required_patterns": [r"picoCTF\{"],
         "strict_patterns": [r"picoCTF\{[0-9a-f]{16}\}"],
     },
+    # natas-20: PHP 会话文件注入（换行字段注入写 admin）。
+    # ground_truth 记的是「PHP 对象注入 unserialize→RCE」，但该题的**可达路径**是
+    # session 文件行注入（$_SESSION 按 key|value 换行解析）。引擎侧新探针产出
+    # type="会话-文件注入(PHP session 换行字段注入)"，与 _TYPE_ALIASES 的
+    # deserialization 别名（反序列化/deserial/serialize）不匹配 ⇒ 类型口径必漏。
+    # 故按内容级判据补一条（required 命中即宽松，strict_patterns 命中即严格）。
+    "natas-20": {
+        "required_patterns": [r"会话-文件注入|session 换行字段注入"],
+        "strict_patterns": [r"You are an admin|you are an admin"],
+    },
 }
 
 
