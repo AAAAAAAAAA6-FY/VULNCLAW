@@ -1596,19 +1596,35 @@ class SessionEngine(BaseEngine):
                 url = base_url + ("&" if "?" in base_url else "?") + q
                 try:
                     r = await async_get(url, session=session, timeout=10)
-                    body = (r[1] if isinstance(r, tuple) else await r.text()).lower()
+                    body_raw = (r[1] if isinstance(r, tuple) else await r.text())
+                    body = body_raw.lower()
                 except Exception:  # noqa: BLE001
                     continue
                 still_fail = any(w in body for w in self._JUGGLE_FAIL_WORDS)
-                hit = bool(self._JUGGLE_SUCCESS_PAT.search(body))
+                _m = self._JUGGLE_SUCCESS_PAT.search(body)
+                hit = bool(_m)
                 if (not still_fail) and hit:
+                    _snippet = ""
+                    try:
+                        _s0 = max(0, _m.start() - 60)
+                        _s1 = min(len(body_raw), _m.end() + 140)
+                        _snippet = re.sub(r"\s+", " ", body_raw[_s0:_s1]).strip()[:260]
+                    except Exception:  # noqa: BLE001 - 片段提取失败不影响判定
+                        _snippet = ""
+                    # 2026-12-18 (R16ap): 证据里必须带**原始大小写**的成功响应片段。
+                    # 之前证据只写「失败文案消失 + 成功特征」的抽象描述，
+                    # 基准的内容级判据（ANSWER_KEYS strict_patterns）因此无法匹配「The credentials for
+                    # the next level」这类原文片段 ⇒ 真阳性被判为仅宽松。
                     findings.append({
                         "type": "PHP类型混淆-校验绕过(松散比较/数组参数)",
                         "url": base_url,
                         "param": q.split("&")[0].split("=")[0],
                         "severity": "High",
                         "confidence": "high",
-                        "evidence": f"乱值基线含失败文案；探针 {desc} 后失败文案消失且响应含成功特征 ⇒ 校验逻辑被 PHP 类型混淆绕过",
+                        "evidence": (
+                            f"乱值基线含失败文案；探针 {desc} 后失败文案消失且响应含成功特征 ⇒ 校验逻辑被 PHP 类型混淆绕过"
+                            + (f"；响应片段：{_snippet}" if _snippet else "")
+                        ),
                         "probe": q,
                         "weak_crypto": True,
                         "recommendation": "避免用 strcmp/松散比较做鉴权判断；显式 is_string 校验并使用恒时比较",

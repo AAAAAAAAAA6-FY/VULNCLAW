@@ -420,6 +420,29 @@ def _expected_report_prefix(ch: dict) -> str:
     return _cands[0] if _cands else ""
 
 
+def _pick_best_report(cands):
+    """从候选报告里挑**真阳性最多**的那份（同数取最新）。
+
+    R16ap (2026-12-18): 旧口径直接取「文件 mtime 最新」的报告。
+    实测（natas-13）同一轮扫描会落两份报告：早的完整报告（32 条真实发现）
+    与后写的 partial 报告（0 条）——取最新会拿到空报告 ⇒ 真阳性被登记为 MISS。
+    口径：findings 数优先，同数取 mtime 更新的；报告不可读时按 0 计。
+    """
+    best = None
+    best_key = None
+    for p in cands:
+        nv = 0
+        try:
+            data = json.loads(Path(p).read_text(encoding="utf-8"))
+            nv = len(data.get("vulnerabilities") or [])
+        except Exception:  # noqa: BLE001 - 报告不可读按 0 计（不影响其他候选）
+            nv = 0
+        key = (nv, p.stat().st_mtime)
+        if best_key is None or key > best_key:
+            best, best_key = p, key
+    return best
+
+
 def run_scanner(ch: dict, scan_dir: Path, t0: float):
     cmd = [
         str(PY), str(SCANNER), "scan", "-t", _authed_url(ch),
@@ -516,7 +539,10 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
                 else f"scanner rc={proc_returncode},")
         return None, (f"{_why} no report matched prefixes={prefixes} "
                       f"(见 {scan_dir / 'scanner_stdout.log'} 尾部)"), time.time() - t0
-    return cands[-1], "", time.time() - t0
+    # R16ap (2026-12-18): 候选报告不能只看「最新」，要按**真实 findings 数**择优。
+    # 实测（natas-13）：同一轮扫描会写出两个报告——早的完整报告（32 条真实发现）
+    # 与后写的 partial 报告（0 条）；取「最新」会拿到空报告 ⇒ 真阳性被登记为 MISS。
+    return _pick_best_report(cands), "", time.time() - t0
 
 
 # ---------------------------------------------------------------
