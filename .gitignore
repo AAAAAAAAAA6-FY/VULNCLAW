@@ -28,6 +28,10 @@ __pycache__/
 .dsh-ops/
 .agents/
 
+# DSH CodeGraph 插件的本地索引库（codegraph.db / daemon.pid / wal；工具产物，与 .dsh-ops 同类）。
+# 2026-12-20 加：插件启用后自动在工作区根创建；目录内自带 .gitignore，此处双保险防 git status 污染。
+.codegraph/
+
 # ============ pytest / mypy ============
 .pytest_cache/
 .mypy_cache/

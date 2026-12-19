@@ -72,6 +72,11 @@ ALLOWED_ROOT_ITEMS = {
     ".nuclei-config",
     ".uncover-config",
     "nuclei",
+    # DSH CodeGraph 插件的本地索引库（**工具产物**，与 .archify / viz / .agent-teams 同类）。
+    # 2026-12-20 登记：codegraph 会在工作区根建 .codegraph/（codegraph.db + daemon.pid + wal 等，
+    # 实测 ~118MB），目录内自带 .gitignore（忽略除自身外全部内容），未登记曾致 root_is_clean 变红
+    # （实证失败信息 `根目录出现未登记条目: ['.codegraph']`）。它不是项目数据，不要往里提交。
+    ".codegraph",
     # ⛔ 2026-10-16：用户明确不再使用 Trae / WorkBuddy，登记项一并移除
     #    （.trae 已从上方 IDE 组移除，.workbuddy 整目录已删除）。
     #    若这两个目录再次出现，应当变红（test_root_is_clean 报「根目录出现未登记条目」），
