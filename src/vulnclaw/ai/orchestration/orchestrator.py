@@ -1552,12 +1552,30 @@ class V100Orchestrator(FindingEvidenceMixin):
     def _classify_finding_verdict(finding: Dict) -> str:
         """C4-C10 三档分级：confirm / likely / suspicious。
 
+        R17a(2026-12-20)：先跑确定性确认状态机（core/confirmation.py）——
+        家族硬证据（time_ab_verified / cmd_output / OOB / cross_identity 等）⇒ confirm，
+        AI 反对只记 ai_dissent 不降级；只在确定性层给出 none 时才回退旧 AI 口径。
+        真实报告实测：2422 条 finding 的 verdict 全 suspicious/pending_review（零 confirm），
+        根因就是 confirm 被系在 ai_verdict=="真实漏洞" 上，而 AI 降级时写「待人工复核」。
+
         严格低误报优先，规则保持可解释：
-        1) 硬实锤（exploited / cross_confirmed / OOB 回调）或
-           高置信(高/high/>=90)且 ai_verdict=真实漏洞  -> confirm；
-        2) ai_verdict=真实漏洞 且置信中等（中/medium）  -> likely（需人工复核，概率较高）；
+        1) 硬实锤（exploited / cross_confirmed / OOB 回调）或确定性硬证据 -> confirm；
+        2) 确定性差分证据或 ai_verdict=真实漏洞 且置信中等 -> likely；
         3) 其余（待人工复核 / 已跳过 / 预算已满 / 低优先级 / 非漏洞 / low）-> suspicious。
         """
+        try:
+            from vulnclaw.core.confirmation import classify as _confirm_classify
+            _cf = _confirm_classify(finding)
+            finding["confirmation"] = _cf
+            # 确定性层已给出明确裁决（hard/differential）时采用，且只允许升级不允许降级
+            if _cf["level"] in ("hard", "differential"):
+                _rank = {"suspicious": 0, "likely": 1, "confirm": 2}
+                _old = str(finding.get("verdict") or "suspicious")
+                if _rank[_cf["verdict"]] >= _rank.get(_old, 0):
+                    finding["verdict"] = _cf["verdict"]
+                    return _cf["verdict"]
+        except Exception:  # noqa: BLE001 - 确认层异常不得阻断主链路（fail-open 到旧口径）
+            pass
         if finding.get("verdict"):
             return finding["verdict"]
         if (

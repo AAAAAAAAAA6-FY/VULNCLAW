@@ -297,7 +297,10 @@ def test_sql_finding_still_downgraded_when_llm_rejects(monkeypatch):
         "method": "GET",
         "severity": "High",
         "payload": "'",
-        "evidence": "sql syntax error near '1'",
+        # 有引擎技术信号（走 tech_signal_retain 保守保留），但**不含 R17a 硬证据签名**
+        # （"sql syntax" 等 DB 报错文本）——本 fixture 测的是"非组件 finding 不得被组件
+        # 分支放行，verify 未背书时仍进 pending_review"的守恒护栏。
+        "evidence": "响应 error（注入参数附近，无完整 SQL 报错签名）",
         "engine_confidence": "高",
     }
     phase = _VerifyPhase([v])
