@@ -166,7 +166,22 @@ class SourceCodeLeakEngine(_ProbeEngine):
         ".svn/wc.db",
         ".DS_Store",
         ".idea/workspace.xml",
+        # R16au(2026-12-20, natas-6 MISS 实证)：PHP include 资源文件族 —— 源码里的
+        # `include "includes/secret.inc"` 指向**不经解释器执行**的裸 .inc 文件，GET 直取即泄露
+        # （靶侧实测：includes/secret.inc 200/39B，正文 `<? $secret = "..." ?>`）。
+        # 判据见 _looks_like_php_include_resource；无扩展名裸目录不在清单内（误报面大，留给 dirsearch 线）。
+        "includes/secret.inc",
+        "includes/config.inc",
+        "includes/secret.inc.php",
+        "includes/config.inc.php",
+        "inc/secret.inc",
+        "inc/config.inc",
+        "config.inc",
+        "secret.inc",
     ]
+
+    #: PHP include 资源文件形态判据：短小、非 HTML 兜底页、含 PHP 开头标记或变量赋值。
+    _PHP_INCLUDE_RE = __import__("re").compile(r"<\?php|<\?\s|\$\w+\s*=", )
 
     #: 模式C（只追加不替代，见 core/tool_judges.tool_upgrades 与规范 4.6.2）。
     #: **必须精确列 id**：子串 "git" 会撞 exposed-gitmodules/.gitmodules、git-logs-exposure、
@@ -205,6 +220,22 @@ class SourceCodeLeakEngine(_ProbeEngine):
         if self._HTML_FALLBACK_RE.search(text):
             return False
         return bool(self._GITIGNORE_LINE_RE.search(text))
+
+    def _looks_like_php_include_resource(self, path: str, status: int, text: str) -> bool:
+        """R16au: .inc 资源文件泄露判据（natas6 形态）。
+
+        ① status==200 ② 非 HTML 兜底页（SPA/404 页回落首页会撞）③ 正文含 PHP 开头
+        标记或变量赋值 ④ 长度上限（include 资源文件普遍 <2KB；兜底整页远大于此）。
+        `.inc.php` 双扩展名可能被解释器执行后输出空 ⇒ 200+空体也判（nonce：路径本身是证据）。
+        """
+        if status != 200:
+            return False
+        text = text or ""
+        if self._HTML_FALLBACK_RE.search(text):
+            return False
+        if len(text) > 2048:
+            return False
+        return bool(self._PHP_INCLUDE_RE.search(text))
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings: List[Dict] = []
@@ -253,6 +284,11 @@ class SourceCodeLeakEngine(_ProbeEngine):
             elif path == ".idea/workspace.xml" and "<module " in text:
                 evidence = "JetBrains 项目配置泄露（模块/路径信息）"
                 severity = "Medium"
+            elif path.endswith((".inc", ".inc.php")) and self._looks_like_php_include_resource(path, status, text):
+                # R16au: PHP include 资源直取（natas6 形态：includes/secret.inc 39B 含 $secret 赋值）
+                _m = self._PHP_INCLUDE_RE.search(text)
+                _snip = text[_m.start():_m.start()+80].strip() if _m else ""
+                evidence = f"PHP include 资源文件可直取（含敏感变量赋值）：{_snip!r}"
 
             if evidence:
                 _row = {

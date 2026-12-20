@@ -82,3 +82,37 @@ def test_info_template_keeps_engine_severity(monkeypatch):
     assert len(rows) == 1
     assert rows[0]["severity"] == "High"            # 未被 info 拉低
     assert rows[0]["tool_severity"] == "Info"
+
+
+# ---- R16au(2026-12-20): PHP include 资源文件族（natas6 形态） ----
+def test_php_include_resource_direct_fetch(monkeypatch):
+    """`include "includes/secret.inc"` 指向不经解释器执行的裸 .inc ⇒ GET 直取即泄露。
+
+    实测 natas6: includes/secret.inc 200/39B 正文 `<? $secret = "..." ?>`，
+    旧 PROBE_PATHS 只有 git/svn/.DS_Store/.idea 七条 ⇒ 引擎直跑 0 findings。
+    行为级守卫：命中产出 `源码/版本控制泄露(includes/secret.inc)` High + 证据含赋值片段。
+    """
+    _mock(monkeypatch, {T + "/includes/secret.inc": (200, '<?\n$secret = "FOEIUWGHFEEUHOFUOIU";\n?>\n', {})})
+    rows = [f for f in _scan() if f["url"].endswith("/includes/secret.inc")]
+    assert len(rows) == 1, rows
+    assert rows[0]["type"] == "源码/版本控制泄露(includes/secret.inc)"
+    assert rows[0]["severity"] == "High"
+    assert "$secret" in rows[0]["evidence"]
+
+
+def test_php_include_probe_rejects_html_fallback(monkeypatch):
+    """防误报三闸：404 / HTML 兜底页（SPA 回落首页）/ 超长正文 都不许报。"""
+    html_page = "<html><head><title>home</title></head><body>welcome</body></html>"
+    _mock(monkeypatch, {
+        T + "/includes/secret.inc": (200, html_page, {}),          # HTML 兜底
+        T + "/inc/secret.inc": (404, "", {}),                       # 404
+        T + "/config.inc": (200, "<?php\n" + "// pad\n" * 500 + "$a=1;", {}),  # 超长（>2048）
+    })
+    rows = [f for f in _scan() if f["url"].endswith((".inc", ".inc.php"))]
+    assert rows == [], f"HTML 兜底/404/超长正文不得判 include 资源泄露: {rows}"
+
+
+def test_php_include_probe_list_has_secret_inc():
+    """清单契约：R16au 的 8 条 include 族必须在 PROBE_PATHS（防清单回退）。"""
+    for p in ("includes/secret.inc", "includes/config.inc", "secret.inc", "config.inc"):
+        assert p in m.SourceCodeLeakEngine.PROBE_PATHS, f"PROBE_PATHS 缺 {p}"
