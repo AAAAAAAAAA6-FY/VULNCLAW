@@ -251,3 +251,109 @@ def test_session_injection_probe_clears_cookies_first():
     i_base = src.find("_base = await async_get")
     assert i_clear != -1, "缺少 clear_domain 清 cookie"
     assert i_base != -1 and i_clear < i_base, "清 cookie 必须发生在基线 GET 之前"
+
+# ---- R16at(2026-12-20): HPP 同键多值探针（natas30 形态） ----
+NATAS30_HTML = (
+    '<html><form action="index.pl" method="POST">'
+    'Username: <input name="username"><br>'
+    'Password: <input name="password" type="password"><br>'
+    '<input type="submit" value="login" /></form></html>'
+)
+
+
+def test_hpp_probe_password_field_recovery():
+    """natas30 的 Perl 门是 param('username') && param('password') 双钥匙：
+
+    _extract_form_fields 按 type="password" 跳过 password 输入框 ⇒ 探针请求缺
+    password 字段 ⇒ 后端短路、全部请求拿回表单回显零差分（R16at 直跑实证）。
+    行为级守卫（查名字不查行为被 docstring 子串兜住，已实证假绿一次）：
+    1) NATAS30_HTML（password 带显式 type）⇒ attack 请求 data 必须含 password 键；
+    2) password 输入框无 name 的页面 ⇒ 探针必须早退 None（不能发缺钥匙的请求）。
+    """
+    import asyncio
+    import vulnclaw.engines.web_injection_engines as mod
+
+    eng = SQLiEngine()
+    loop = asyncio.new_event_loop()
+    try:
+        seen = {}
+
+        async def fake_post(url, data=None, session=None, timeout=None, no_retry=False, **kw):
+            seen.setdefault('calls', []).append(data)
+            return (200, "<html>fail :(</html>", {})
+
+        mod.async_post = fake_post
+        loop.run_until_complete(
+            eng._probe_hpp_multi_value('http://t.local/', 'username', '', None, NATAS30_HTML, deadline=None)
+        )
+        calls = [c for c in seen['calls'] if isinstance(c, list)]
+        assert calls, "探针未发出任何请求"
+        with_pw = [c for c in calls if any(k.lower() == 'password' for k, _ in c)]
+        assert with_pw, f"attack/base 请求缺 password 键（后端门短路）: {calls[0]}"
+
+        # 变体：password 输入框完全无 name ⇒ 探针必须早退（不发缺钥匙请求）
+        seen_no_pw = {'calls': []}
+        seen.clear()
+        html_no_pw = ('<html><form action="index.pl" method="POST">'
+                      'Username: <input name="username"><br>'
+                      '<input type="password"><br>'
+                      '<input type="submit" value="login" /></form></html>')
+        r = loop.run_until_complete(
+            eng._probe_hpp_multi_value('http://t.local/', 'username', '', None, html_no_pw, deadline=None)
+        )
+        assert r is None
+        # 无 password 名 ⇒ 探针在基线请求之前就早退 ⇒ 不应发出任何（含 password 的）请求
+        assert not seen.get('calls'), "无 password 名的页面不得发出任何请求（早退）"
+    finally:
+        loop.close()
+
+
+def test_hpp_probe_contract_and_hit(monkeypatch):
+    """契约 + 命中双断言（零网络）：
+
+    1) async_post 收到的 attack data 必须是 list-of-tuples 且含同键双值
+       （param=payload 在前、param=类型常量在后）——这是 HPP 的本体；
+    2) 注入响应含 win 族文案而基线不含 ⇒ 探针产出 High finding，判分字段不回退。
+    """
+    import asyncio
+    import vulnclaw.engines.web_injection_engines as mod
+
+    eng = SQLiEngine()
+    seen = {}
+
+    async def fake_post(url, data=None, session=None, timeout=None, no_retry=False, **kw):
+        seen.setdefault('calls', []).append(data)
+        if isinstance(data, list) and any(k == 'username' and v == '1 or 1=1#' for k, v in data):
+            return (200, "<html>win!<br>here is your result:<br>natas31XYZ</html>", {})
+        return (200, "<html>fail :(</html>", {})
+
+    monkeypatch.setattr(mod, 'async_post', fake_post)
+    r = asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
+        eng._probe_hpp_multi_value('http://t.local/', 'username', '', None, NATAS30_HTML, deadline=None)
+    )
+    assert r is not None, "基线无 win 文案 + 注入命中 win 文案 ⇒ 必须产出 finding"
+    assert r['type'] == 'SQL注入-认证绕过(HPP同键多值+类型提示)'
+    assert r['severity'] == 'High' and r['confidence'] == 'high'
+    assert r['method'] == 'hpp_multi_value'
+    # 本体断言：确实发出了同键双值请求
+    multi = [d for d in seen['calls'] if isinstance(d, list)]
+    assert multi, "探针从未发出 list-of-tuples（同键多值）请求"
+    dupe = [d for d in multi if sum(1 for k, _ in d if k == 'username') >= 2]
+    assert dupe, f"attack 请求缺同键双值形态: {multi[:2]}"
+
+
+def test_hpp_probe_no_false_positive_on_uniform_responses(monkeypatch):
+    """防误报：所有响应同形（无 win 文案、无截断）⇒ 必须返回 None。"""
+    import asyncio
+    import vulnclaw.engines.web_injection_engines as mod
+
+    eng = SQLiEngine()
+
+    async def fake_post(url, data=None, session=None, timeout=None, no_retry=False, **kw):
+        return (200, "<html>fail :(</html>", {})
+
+    monkeypatch.setattr(mod, 'async_post', fake_post)
+    r = asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
+        eng._probe_hpp_multi_value('http://t.local/', 'username', '', None, NATAS30_HTML, deadline=None)
+    )
+    assert r is None
