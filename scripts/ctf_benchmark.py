@@ -535,6 +535,44 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
     cands = sorted({p for p in cands}, key=lambda p: p.stat().st_mtime)
     cands = [c for c in cands if c.stat().st_mtime >= t0 - 5]
     if not cands:
+        # R16av(2026-12-20): 并发基准下，早收口轮次的 partial 报告会被**其它轮次启动期的
+        # compact_runtime_artifacts**（scan_main.py:1318，live_grace_s=3600 只护"本进程产物"）
+        # 归档进 reports_archive*.zip（实测 natas-2 partial 25 条 finding 含 2 条目录列表
+        # 被加 epoch 前缀收进 zip ⇒ glob 找不到 ⇒ "no report matched" ⇒ 误判 MISS）。
+        # 补归档 zip 源：同名前缀 + mtime >= t0-5 的条目解压出来参与择优。
+        import zipfile as _zf
+        import io as _io
+        for zpath in sorted(REPORTS_DIR.glob("reports_archive*.zip")):
+            try:
+                with _zf.ZipFile(zpath) as z:
+                    for name in z.namelist():
+                        base = name.rsplit("_", 0)[-1] if "_" in name else name
+                        # 条目名可能带 "<epoch>_" 前缀（同名追加时生成），剥掉再匹配
+                        stripped = name
+                        head = name.split("_", 1)
+                        if len(head) == 2 and head[0].isdigit():
+                            stripped = head[1]
+                        if not any(prefix in stripped for prefix in prefixes):
+                            continue
+                        mtime = z.getinfo(name).date_time
+                        from calendar import timegm
+                        _mt = timegm(tuple(mtime) + (0,) * 0) if False else None
+                        # zipfile 无 epoch mtime；用 zip 文件本身 mtime 近似（归档必然发生在报告写出后）
+                        if zpath.stat().st_mtime < t0 - 5:
+                            continue
+                        try:
+                            data = json.loads(z.read(name).decode("utf-8", errors="replace"))
+                        except Exception:  # noqa: BLE001 - 不可读条目按 0 计
+                            continue
+                        # 落临时文件参与统一择优（保持 _pick_best_report 口径）
+                        import tempfile as _tf
+                        _tmp = Path(_tf.mkdtemp(prefix="ctfb_arch_")) / Path(stripped).name
+                        _tmp.write_bytes(z.read(name))
+                        cands.append(_tmp)
+            except Exception:  # noqa: BLE001 - 归档不可读不影响活文件口径
+                continue
+        cands = sorted({p for p in cands}, key=lambda p: p.stat().st_mtime)
+    if not cands:
         _why = (f"scanner timeout {_scan_timeout_s}s 且" if _timed_out
                 else f"scanner rc={proc_returncode},")
         return None, (f"{_why} no report matched prefixes={prefixes} "
