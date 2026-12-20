@@ -170,3 +170,31 @@ def test_real_payload_table_yields_working_probe_for_time_blind_lab():
             if any(k in str(p).upper() for k in ("SLEEP(", "BENCHMARK("))
             and "SLEEP(0)" not in str(p).upper()]
     assert hits, f"没有任何能触发 /time_blind 的探针: {[str(p) for p, _ in probes]}"
+
+
+def test_double_quote_time_probe_survives_standard_payload_limit():
+    """R16as（2026-12-20, natas-17 双引号闭合盲注 MISS 实证）：
+
+    natas17 的闭合形态是双引号（`username=" OR SLEEP(5)#` 挂死 20.9s/21.5s 实测），
+    而旧载荷表 `" AND SLEEP` 双引号族 0 变体 ⇒ 引擎识别 MySQL 后仍全表无差异。
+
+    三条断言（缺一即回潮）：
+    1. 载荷表**存在**双引号 OR 时间探针（能力缺口根判据）；
+    2. 在 standard 档 payload_limit=10 的截断窗口内**存活**（位置约束：
+       放在数值 SLEEP 对之后 = index 10 恰被 unique[:max_count] 切掉的实测教训）；
+    3. standard(10) 截断集构造的快失败探针组**含**该探针（select_fast_fail_probes
+       的 time_probes[:2] 才能选到它，MySQL 方言 SLEEP 排序优先于 WAITFOR）。
+    """
+    eng = SQLiEngine()
+    full = eng._get_payloads_for_db("MySQL", "username", 10**6)
+    dq_time = [(p, d) for p, d in full
+               if str(p).startswith('"') and any(k in str(p).upper() for k in ("SLEEP", "PG_SLEEP", "WAITFOR"))]
+    assert dq_time, "载荷表缺双引号时间探针（能力缺口回潮）"
+
+    standard = eng._get_payloads_for_db("MySQL", "username", 10)
+    assert any(str(p).startswith('" OR SLEEP') for p, _ in standard), \
+        f"双引号时间探针没活过 standard 档截断（unique[:10]）: {[str(p) for p, _ in standard]}"
+
+    probes = _probes_for(eng, standard, "MySQL")
+    assert any(str(p).startswith('" OR SLEEP') for p, _ in probes), \
+        f"快失败探针组没选到双引号时间探针: {[str(p) for p, _ in probes]}"
