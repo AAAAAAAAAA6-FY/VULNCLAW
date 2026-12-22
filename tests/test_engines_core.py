@@ -2008,6 +2008,26 @@ class TestEngineSchedulingReachability:
         assert "cross_subdomain" not in prio
         assert "cross_subdomain" not in known
 
+    def test_source_code_leak_is_in_global_pool_with_scan_branch(self):
+        """2026-12-20 R16aw: source_code_leak 是 scan 型引擎（check() 恒返 None）。
+
+        留在 coverage_fallback（check-only + alpha 截断）导致无参目标 natas-6 零召回；
+        必须静态登记进目标级池 global_engines，且实现真的有 scan 分支。
+        """
+        reg, prio, glob, known = self._pools()
+        assert "source_code_leak" in reg
+        assert "source_code_leak" in glob, (
+            "registered but not statically scheduled; must be in global_engines "
+            "(GT-direct pool) instead of relying on runtime coverage_fallback"
+        )
+        # 注：source_code_leak 早已作为「键镜像」列在参数级 engine_priority字典里（HEAD 既有），
+        # 故此处不断言 not in prio；本用例钉的是「scan 型引擎必须进目标级 global 池」。
+        assert "source_code_leak" not in known
+        from vulnclaw.engines import ENGINE_REGISTRY
+        entry = ENGINE_REGISTRY["source_code_leak"]
+        cls = entry if isinstance(entry, type) else type(entry)
+        assert callable(getattr(cls, "scan", None)), "scan 分支缺失，静态注册无意义"
+
 
 class TestMergeEndpointsCalibrationGate:
     """校准端点闸门：/__baseline__ 这类 ground-truth 校准路由不得混入端点池（2026-10-19）。

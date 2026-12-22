@@ -344,6 +344,10 @@ _GT_DIRECT_GLOBAL_ENGINES = frozenset({
     # (pico-picobrowser bench: 660 picks all priority-8, 0 ua_gate picks in
     # 1501s wall). Same starvation pattern form_post_probe fixed on 2026-11-17.
     "ua_gate",
+    # 2026-12-20 R16aw: source_code_leak 是 scan 型引擎（check() 恒返 None），
+    # 留在 coverage_fallback（check-only + alpha 截断）导致无参目标 natas-6 零召回。
+    # 与 ua_gate 同属「GT 直连」梯位，必须静态登记进目标级池。
+    "source_code_leak",
 })
 # 12 rather than 10: must strictly be higher than _COVERAGE_FALLBACK_PRIORITY(11). Otherwise, the 20 zero GT value engines will be
 _GLOBAL_ENGINE_PRIORITY_DIRECT_GT = 12
@@ -3985,6 +3989,9 @@ async def _generate_tasks(self):
         "redis_unauth",
         # 2026-12-14 R16\uff1aUA \u95e8\u7981\u5dee\u5f02\u5f15\u64ce\u9759\u6001\u6ce8\u518c\u5230\u76ee\u6807\u7ea7\u6c60\uff08\u540c redis_unauth \u53e3\u5f84\uff09\u3002
         "ua_gate",
+        # 2026-12-20 R16aw: source_code_leak 是 scan 型引擎（check() 恒返 None），
+        # 只靠 coverage_fallback 会被 alpha 截断饿死；静态登记进目标级池（同 ua_gate 口径）。
+        "source_code_leak",
     ]
     try:
         from vulnclaw.core.scanner import get_all_engines
