@@ -26,7 +26,7 @@ import pytest
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "engines"
 
 # 已完成 emitter 迁移的文件（必须保持零 findings.append）。
-MIGRATED_FILES = ("http_engines.py", "stored_param_chain_engines.py", "second_order_injection_engines.py")
+MIGRATED_FILES = ("http_engines.py", "stored_param_chain_engines.py", "second_order_injection_engines.py", "ua_gate_engine.py")
 
 # 迁移账本：尚未迁移的文件及其 AST 口径存量 findings.append 数（2026-11-02 快照，
 # 由 _runtime_cache/tmp/gen_whitelist.py 生成）。逐批迁移后从此处删除对应条目。
@@ -73,7 +73,6 @@ NOT_YET_MIGRATED: dict[str, int] = {
     "web_advanced_engines.py": 3,
     "web_xss_engines.py": 3,
     "websocket_security.py": 5,
-    "ua_gate_engine.py": 1,  # 2026-12-14 R16 新引擎（UA 门禁差异），存量发射点 1
 }
 
 

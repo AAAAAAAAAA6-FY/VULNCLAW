@@ -26,8 +26,17 @@ mobile_engines.mobile_ua_auth_bypass 做「移动 UA 401 / 桌面 UA 200」差�
 import re
 from typing import Dict, List, Optional, Tuple
 
+from vulnclaw.core.emitter import emit
 from vulnclaw.core.utils import async_get
 from vulnclaw.engines.base import BaseEngine
+
+
+def _emit_finding(engine: str, draft: Dict) -> List[Dict]:
+    """R16ax: findings 发射走 emitter 契约闸门（PASS/DOWNGRADED -> [finding]; REJECTED -> []）。"""
+    result = emit(engine, draft)
+    if result.status == "REJECTED":
+        return []
+    return [result.finding]
 
 # 特权 UA 集合：覆盖 picoCTF ua_gate（picobrowser）与常见 UA 门禁场景。
 UA_VARIANTS: Tuple[Tuple[str, str], ...] = (
@@ -39,6 +48,12 @@ UA_VARIANTS: Tuple[Tuple[str, str], ...] = (
 
 # 特权 UA 每端点最多尝试数（防端点爆炸时请求数失控）。
 _MAX_VARIANTS = 3
+# R16ax(2026-12-23): R16ab 的 Referer 门禁探针只在 UA 全部无命中时补发 1 次。
+# 每端点请求上限 = UA 变体 + Referer 探针；账本/测试按此口径对账（旧口径 32 已过期）。
+_MAX_REFERER_PROBES = 1
+_MAX_REQUESTS_PER_ENDPOINT = _MAX_VARIANTS + _MAX_REFERER_PROBES
+# scan() 候选去重后上限；总请求上限 = 候选上限 × (1 次基线 + 每端点变体上限)。
+_MAX_SCAN_CANDIDATES = 8
 
 # 基线长度上限：超过则长度跃迁判据失效（大页噪声防护）。
 _BASELINE_LEN_CAP = 4096
@@ -179,9 +194,10 @@ class UAGateEngine(BaseEngine):
                 v_body = resp[1] if isinstance(resp[1], str) else ""
                 hit = _decide(baseline, (v_status, v_body))
                 if hit:
-                    return {
+                    _out = _emit_finding(self.name, {
                         "url": url,
                         "type": "UA 门禁差异",
+                        "severity": "Medium",
                         "engine_confidence": "中",
                         "evidence": (
                             f"切换 User-Agent（{ua_label}）后响应跃迁 "
@@ -192,11 +208,13 @@ class UAGateEngine(BaseEngine):
                         "diff_ratio": 0.0,
                         "ua_label": ua_label,
                         "ua_signal": hit["signal"],
-                    }
+                    })
+                    return _out[0] if _out else None
             # R16ab: UA 无差异时补试 Referer 门禁（auth_bypass_header 家族另一半）。
             _ref = await self._probe_referer_gate(url, baseline, session)
             if _ref:
-                return _ref
+                _out = _emit_finding(self.name, _ref)
+                return _out[0] if _out else None
             return None
         except Exception:  # noqa: BLE001 - 引擎级失败隔离
             return None
@@ -258,7 +276,7 @@ class UAGateEngine(BaseEngine):
             if isinstance(raw, list):
                 candidates.extend(p for p in raw if isinstance(p, str) and p.startswith(("http://", "https://")))
         candidates.insert(0, target)
-        candidates = list(dict.fromkeys(candidates))[:8]
+        candidates = list(dict.fromkeys(candidates))[:_MAX_SCAN_CANDIDATES]
         try:
             from vulnclaw.core.logger import logger as _log
             _log.info("🧪 [UAGate] 入口: candidates=%d kwargs=%s" % (len(candidates), sorted(kwargs.keys())))
@@ -279,7 +297,7 @@ class UAGateEngine(BaseEngine):
                         continue
                     hit = _decide(baseline, (resp[0], resp[1] if isinstance(resp[1], str) else ""))
                     if hit:
-                        findings.append({
+                        findings.extend(_emit_finding(self.name, {
                             "url": url,
                             "type": "UA 门禁差异",
                             "severity": "Medium",
@@ -292,13 +310,13 @@ class UAGateEngine(BaseEngine):
                             ),
                             "ua_label": ua_label,
                             "ua_signal": hit["signal"],
-                        })
+                        }))
                         break
                 # R16ab: UA 无差异时补试 Referer 门禁（目标级同样要覆盖）。
                 if not any(f.get("url") == url for f in findings):
                     _ref = await self._probe_referer_gate(url, baseline, session)
                     if _ref:
-                        findings.append(_ref)
+                        findings.extend(_emit_finding(self.name, _ref))
             except Exception:  # noqa: BLE001 - 单端点失败不影响其余端点
                 continue
         try:

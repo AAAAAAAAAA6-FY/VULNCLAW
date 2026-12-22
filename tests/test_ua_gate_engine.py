@@ -168,12 +168,18 @@ def test_check_caps_variant_requests(monkeypatch):
     eng = UAGateEngine()
     seen = _patch_async_get_by_ua(monkeypatch, {}, default=(403, "b", {}))
     _run(eng.check("http://target/", "", (403, "b", {}), "", _FakeSession()))
-    assert len(seen) <= ug._MAX_VARIANTS
+    # R16ax(2026-12-23): R16ab 起 UA 全无命中时补发 1 次 Referer 探针，
+    # 每端点上限 = _MAX_VARIANTS + _MAX_REFERER_PROBES（旧断言 <= _MAX_VARIANTS 已过期）。
+    assert len(seen) <= ug._MAX_REQUESTS_PER_ENDPOINT
+    assert ug._MAX_REQUESTS_PER_ENDPOINT == ug._MAX_VARIANTS + 1
+    # 末次请求即 Referer 探针（无 User-Agent 头）且只发 1 次。
+    referer_probes = [ua for ua in seen if ua is None]
+    assert len(referer_probes) == 1, seen
 
 
 def test_check_tolerates_malformed_response(monkeypatch):
     eng = UAGateEngine()
-    # 全部变体都返回畸形响应 ⇒ 引擎吞掉并静默；请求数 = _MAX_VARIANTS。
+    # 全部变体都返回畸形响应 ⇒ 引擎吞掉并静默；请求数 = _MAX_REQUESTS_PER_ENDPOINT。
     async def _junk(url, session=None, headers=None, timeout=None, **kwargs):
         return "not-a-tuple"
 
@@ -213,8 +219,8 @@ def test_scan_caps_candidates(monkeypatch):
     seen = _patch_async_get_by_ua(monkeypatch, {}, default=(200, "same", {}))
     pages = [f"http://target/p{i}" for i in range(20)]
     _run(eng.scan("http://target/", _FakeSession(), form_pages=pages))
-    # 候选去重后上限 8 ⇒ 每候选 1 基线 + 3 变体 = 32 次。
-    assert len(seen) <= 8 * (1 + ug._MAX_VARIANTS)
+    # 候选去重后上限 8 ⇒ 每候选 1 基线 + (3 UA + 1 Referer) 探针 = 5 次，共 40 次。
+    assert len(seen) <= ug._MAX_SCAN_CANDIDATES * (1 + ug._MAX_REQUESTS_PER_ENDPOINT)
 
 
 def test_scan_tolerates_endpoint_failure(monkeypatch):
@@ -253,3 +259,80 @@ def test_ua_gate_scan_deep_positive(monkeypatch):
     assert "payload" and payload.strip() and "status" in payload, payload
     assert f["type"] == "UA 门禁差异" and f["severity"] == "Medium"
     assert any(u and u.startswith("picobrowser") for _, u in seen), seen
+
+
+# ---------------------------------------------------------------------------
+# R16ax(2026-12-23): ua_gate 发射收口到 vulnclaw.core.emitter 契约闸门
+# ---------------------------------------------------------------------------
+
+def test_ua_gate_types_registered_in_emitter_contracts():
+    from vulnclaw.core.emitter import CONTRACTS
+    for t in ("UA 门禁差异", "Referer 门禁差异"):
+        assert t in CONTRACTS, f"CONTRACTS 缺少 {t}"
+        assert CONTRACTS[t].max_severity == "Medium"
+        assert CONTRACTS[t].required_evidence_keys == ("evidence",)
+
+
+def test_check_ua_hit_carries_medium_severity_and_passes_emit(monkeypatch):
+    """check() 的 UA 命中必须带 severity=Medium 并能通过 emitter（不全绿降档/不拒收）。"""
+    from vulnclaw.core.emitter import emit
+    eng = UAGateEngine()
+    _patch_async_get_by_ua(monkeypatch, {
+        "picobrowser": (200, "Welcome admin", {}),
+    }, default=(403, "forbidden", {}))
+    out = _run(eng.check("http://target/admin", "", (403, "forbidden", {}), "", _FakeSession()))
+    assert out is not None
+    assert out.get("severity") == "Medium", out
+    # 复判：同一 draft 过 emit 必须 PASS（无 exceeds_contract_max / unknown_severity）。
+    res = emit("ua_gate", dict(out))
+    assert res.status == "PASS" and res.reason == "", res
+    assert res.finding["severity"] == "Medium"
+
+
+def test_check_referer_hit_passes_emit(monkeypatch):
+    from vulnclaw.core.emitter import emit
+    eng = UAGateEngine()
+    baseline_body = (
+        'Access disallowed. You are visiting from "" while authorized users '
+        'should come only from "http://natas5.example/"'
+    )
+    denied = ("UA 探针都无差异", None)
+
+    async def _fake(url, session=None, headers=None, timeout=None, **kw):
+        h = headers or {}
+        if "Referer" in h:
+            return (200, "Access granted. The password for next is XYZ", {})
+        return (403, "forbidden", {})
+
+    monkeypatch.setattr(ug, "async_get", _fake)
+    out = _run(eng.check("http://target/", "", (403, baseline_body, {}), "", _FakeSession()))
+    assert out is not None and out["type"] == "Referer 门禁差异", out
+    assert out["referer_expected"] == "http://natas5.example/"
+    res = emit("ua_gate", dict(out))
+    assert res.status == "PASS" and res.reason == "", res
+
+
+def test_emit_rejects_ua_finding_without_evidence():
+    from vulnclaw.core.emitter import emit
+    res = emit("ua_gate", {"url": "http://t/", "type": "UA 门禁差异", "severity": "Medium"})
+    assert res.status == "REJECTED" and res.reason == "missing_evidence"
+    assert res.finding is None
+
+
+def test_scan_referer_hit_only_when_ua_silent(monkeypatch):
+    """scan(): UA 已命中的端点不得再发 Referer 探针（每端点请求上限的语义锚）。"""
+    eng = UAGateEngine()
+    seen = []
+
+    async def _fake(url, session=None, headers=None, timeout=None, **kw):
+        h = headers or {}
+        ua = h.get("User-Agent") or ""
+        seen.append(("Referer" in h, ua))
+        if ua.startswith("picobrowser"):
+            return (200, "picoCTF{abc12345}", {})
+        return (403, "denied", {})
+
+    monkeypatch.setattr(ug, "async_get", _fake)
+    out = _run(eng.scan("http://target/", _FakeSession()))
+    assert len(out) == 1 and out[0]["type"] == "UA 门禁差异"
+    assert not any(is_ref for is_ref, _ in seen), seen

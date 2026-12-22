@@ -9,7 +9,7 @@
 #
 #   16 条能力链里，只有 2 条真的有处理函数（且要 import recon 之后才注册）：
 #       liveness   -> ['httpx']            （recon.py:685 注册）
-#       port_scan  -> ['fscan','nmap','rustscan']（recon.py:2040 注册）
+#       port_scan  -> ['fscan','nmap','rustscan']（recon.py:2107 注册）
 #   其余 14 条 handlers = []，包括 sqli_deep(sqlmap) / xss_deep(dalfox)。
 #
 # 后果（实测数据）：`tool_usage.jsonl` 3817 行真实执行记录里
@@ -75,7 +75,7 @@ capabilities:
     division: fallback
     wiring: wired
     reason: >-
-      recon.py:2040 为每个候选工具注册 handler；builtin_socket_scan 是兜底。
+      recon.py:2107 为每个候选工具注册 handler；builtin_socket_scan 是兜底。
       实测 rustscan 96 / fscan 96 / nmap 331 次 ⇒ 真的在跑。
 
   # ------------------------------------------------- 声明了但从未接线（待办）

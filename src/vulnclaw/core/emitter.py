@@ -255,6 +255,11 @@ def _build_contracts() -> Dict[str, FindingContract]:
     add("SQL二次注入(存储型)", "High")
     add("Second-order injection (stored quote breaks readback query)", "High")
 
+    # ---- R16ax(2026-12-23): ua_gate_engine 迁移入闸（UA / Referer 门禁差异）----
+    # 两族 draft 的 severity 均为 Medium、evidence 非空；契约与现状对齐（零行为增量）。
+    add("UA 门禁差异", "Medium")
+    add("Referer 门禁差异", "Medium")
+
     return contracts
 
 

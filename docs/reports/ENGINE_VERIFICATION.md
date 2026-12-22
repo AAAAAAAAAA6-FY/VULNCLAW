@@ -82,7 +82,7 @@
 | session | SessionEngine | scan+check | 已验证（fixture+测试引用） | session.yaml | test_adaptive_wiring.py, test_app_model_wiring.py, test_auth_session_pool.py 等 |
 | shiro_rememberme | ShiroRememberMeEngine | scan+check | 已验证（fixture+测试引用） | shiro_rememberme.yaml | test_core_imports.py, test_engine_plan.py, test_engine_priority_registry.py 等 |
 | solr_exposure | SolrExposureEngine | scan+check | 已验证（fixture+测试引用） | solr_exposure.yaml, solr_exposure_negative.json, solr_exposure_positive.json | test_coverage_fallback.py, test_engines_core.py |
-| source_code_leak | SourceCodeLeakEngine | scan+check | 已验证（fixture+测试引用） | source_code_leak.yaml | test_core_imports.py, test_engine_priority_registry.py, test_engines_core.py 等 |
+| source_code_leak | SourceCodeLeakEngine | scan+check | 已验证（fixture+测试引用） | source_code_leak.yaml | test_confirmation_state_machine.py, test_core_imports.py, test_engine_priority_registry.py 等 |
 | spring4shell | Spring4ShellEngine | check | 已验证（fixture+测试引用） | spring4shell.yaml | test_engine_deadline_determinism_h.py, test_engine_priority_registry.py, test_engines_core.py 等 |
 | spring_actuator | SpringActuatorEngine | scan+check | 已验证（fixture+测试引用） | spring_actuator.yaml | test_core_imports.py, test_engine_priority_registry.py, test_fast_profile_coverage.py 等 |
 | spring_cloud_gateway | SpringCloudGatewayEngine | scan+check | 已验证（fixture+测试引用） | spring_cloud_gateway.yaml | test_engine_priority_registry.py, test_engines_core.py, test_tool_first_engine.py |

@@ -53,14 +53,14 @@ _REF_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*\.py):(\d+)")
 # 登记表：锚点 = (引用文件名, 期望行号, 语义关键词, 出处说明)
 _OWNERSHIP_ANCHORS = [
     ("recon.py", 685, "httpx", "ownership.yaml 注释表 liveness 注册点"),
-    ("recon.py", 2040, "register_handler", "ownership.yaml 注释表 port_scan 注册点"),
+    ("recon.py", 2107, "register_handler", "ownership.yaml 注释表 port_scan 注册点"),
     ("recon.py", 685, "httpx", "ownership.yaml liveness.reason"),
-    ("recon.py", 2040, "register_handler", "ownership.yaml port_scan.reason"),
+    ("recon.py", 2107, "register_handler", "ownership.yaml port_scan.reason"),
 ]
 _HANDOFF_ANCHORS = [
     ("phases_report.py", 458, "_gate_build_entry",
      "handoff.py docstring _pending_review 台账落盘点"),
-    ("core.py", 3020, "add_review_clue",
+    ("core.py", 3056, "add_review_clue",
      "handoff.py docstring review_clues 采集点"),
 ]
 
