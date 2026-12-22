@@ -24,6 +24,8 @@
 （治理层红线：记录失败绝不影响执行）。
 """
 import sys
+import ipaddress
+from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional, Tuple
 
 from vulnclaw.config.settings import settings
@@ -204,7 +206,6 @@ def _ledger_record(op: str, detail: str, allowed: bool, mode: str, compliance: b
 # 2026-10-17: loopback exemption (see require_approval comment).
 # Only applies to verification-class ops on LOCAL loopback targets.
 _LOOPBACK_OPS = frozenset({"exploit_verify"})
-_LOOPBACK_HOSTS = ("127.", "::1", "localhost", "0.0.0.0")
 _loopback_logged = set()
 
 
@@ -217,6 +218,33 @@ def _extract_target(detail):
         return ""
     rest = text[idx + 4:].strip()
     return rest.split()[0] if rest else ""
+
+
+def _is_loopback_target(url: str) -> bool:
+    """精确判定 detail 里的目标是否为本地回环（G-05 安全收紧）。
+
+    历史实现用 ``("127.", "::1", "localhost", "0.0.0.0")`` 子串匹配，
+    ``http://localhost.evil.com`` / ``http://evil.com/?u=127.0.0.1`` 会被误判为
+    本地靶场 ⇒ 合规模式下真实利用载荷被放行。这里改为解析 URL 的 hostname 后
+    用 ``ipaddress.is_loopback`` 精确判定，域名伪装与查询串注入一律不再豁免。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = urlparse(text if "://" in text else f"//{text}")
+        host = (parsed.hostname or "").strip().lower().strip("[]")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    # localhost / *.localhost 是 RFC 6761 保留的本地域名，等价回环。
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _loopback_exempt(op, detail):
@@ -232,10 +260,7 @@ def _loopback_exempt(op, detail):
     """
     if str(op or "") not in _LOOPBACK_OPS:
         return False
-    target = _extract_target(detail).lower()
-    if not target:
-        return False
-    return any(h in target for h in _LOOPBACK_HOSTS)
+    return _is_loopback_target(_extract_target(detail))
 
 
 def _log_loopback_exempt(op):
