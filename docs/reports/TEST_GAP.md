@@ -12,8 +12,8 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**666** 个
-- 测试函数：**9129** 个
+- 测试文件：**669** 个
+- 测试函数：**9150** 个
 - 引擎总数：**105** ｜ 有测试提及（AST 口径）：**105** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**105** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 - 深度缺口（严格口径）：**0** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
@@ -25,7 +25,7 @@
 | `danger_guard` | 是 | test_baseline_comparison.py |
 | `verification_gateway` | 是 | test_p3_batch2.py |
 | `oob_channel` | 是 | test_adaptive_wiring.py |
-| `smart_queue` | 是 | test_budget_atomic_reserve.py |
+| `smart_queue` | 是 | test_breaker_retry_not_consumed.py |
 | `rate_limiter` | 是 | test_key_modules_behavior.py |
 | `tool_governance` | 是 | test_capability_wiring_p13.py |
 | `report_generator` | 是 | test_advisory_separation.py |
@@ -273,6 +273,7 @@
 | test_ssrf_oracle_honesty.py | 14 |
 | test_tool_governance.py | 14 |
 | test_batch_proc.py | 13 |
+| test_breaker_state_machine.py | 13 |
 | test_cache_deception_guard.py | 13 |
 | test_chain_info_echo_signal.py | 13 |
 | test_corpus_vulhub_eval.py | 13 |
@@ -624,6 +625,8 @@
 | test_baseline_change_guard.py | 4 |
 | test_batch_verify_insufficient_guard.py | 4 |
 | test_benchmark_offline_guard.py | 4 |
+| test_breaker_503_no_open.py | 4 |
+| test_breaker_retry_not_consumed.py | 4 |
 | test_bundle_tool_first_gap.py | 4 |
 | test_dag_retry.py | 4 |
 | test_default_credential_baseline.py | 4 |

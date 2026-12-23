@@ -977,6 +977,11 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
     2. 超时上限取 min(240s, attack 剩余预算)，保证 attack 节点墙钟时间可控。
     3. 超时/异常一律判败出队，不再 requeue（240s x 3 重试 = 960s 是耗时失控主因）。
     """
+    # R17c：新一次派发先清掉上一轮熔断挂起标记（同一 task dict 会被 requeue 再次使用）
+    try:
+        task.pop("_breaker_requeued", None)
+    except Exception:  # noqa: BLE001 - 标记清理失败不影响执行
+        pass
     # ② Retaining exemptions is actually **harmful**: what if the target of a sample task is mistakenly filled with an http(s) URL
     if settings.engine_target_scope_enforce:
         allowed, reason = _engine_task_target_allowed(self, task)
@@ -1153,7 +1158,9 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
 
     try:
         result = await asyncio.wait_for(_lifecycle(), timeout=timeout)
-        if hasattr(self.task_queue, 'complete_task'):
+        # R17c：熔断挂回队列的任务尚未消费 —— retry_task 已把它重新入堆（retry_count 已 +1），
+        # 这里不得 complete_task(success=True)（否则任务被标记完成又被放回堆，下次 get_next 直接 drop）。
+        if hasattr(self.task_queue, 'complete_task') and not task.get("_breaker_requeued"):
             await self.task_queue.complete_task(task_id, success=True)
         self._task_pick_ts.pop(task_id, None)
         return result
@@ -1171,7 +1178,7 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         except Exception:  # noqa: BLE001 - Ledger failure must not affect cancellation semantics
             pass
         logger.debug(f"   [cancel] 任务被取消: {task_id}")
-        if hasattr(self.task_queue, 'complete_task'):
+        if hasattr(self.task_queue, 'complete_task') and not task.get("_breaker_requeued"):
             await self.task_queue.complete_task(task_id, success=False)
         self._task_pick_ts.pop(task_id, None)
         raise
@@ -1187,7 +1194,7 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             f"   [timeout] 任务执行超时 ({timeout:.0f}s), 判失败出队(不重试): "
             f"{task.get('engine', 'unknown')}/{task.get('param', '')}"
         )
-        if hasattr(self.task_queue, 'complete_task'):
+        if hasattr(self.task_queue, 'complete_task') and not task.get("_breaker_requeued"):
             await self.task_queue.complete_task(task_id, success=False)
         self._task_pick_ts.pop(task_id, None)
         return None
@@ -1198,7 +1205,7 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
                     source="phases_executor",
                     detail={"kind": "task_error", "error": str(e)[:200]})
         logger.warning(f"   [error] 任务异常: {task.get('engine', 'unknown')}/{task.get('param', '')} - {e}")
-        if hasattr(self.task_queue, 'complete_task'):
+        if hasattr(self.task_queue, 'complete_task') and not task.get("_breaker_requeued"):
             await self.task_queue.complete_task(task_id, success=False)
         self._task_pick_ts.pop(task_id, None)
         return None
@@ -1284,7 +1291,8 @@ async def _execute_batch(self, task: Dict) -> Optional[List[Dict]]:
 
     async def _run_one(sub: Dict):
         try:
-            res = await self._execute_engine_check(sub)
+            _sub = dict(sub, _no_breaker_requeue=True) if isinstance(sub, dict) else sub
+            res = await self._execute_engine_check(_sub)
             if isinstance(res, dict):
                 return {**sub, "response_snippet": str(res.get("evidence", ""))[:300]}
             return sub
@@ -1666,14 +1674,22 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     # Rectification list item 3: explicitly recycle all _run_one sub-coroutines when the outer layer is cancelled (full sweep interrupted/scheduled timeout),
     # Preventing sub-tasks from accumulating into orphaned coroutines in the 'cancelling' state. Only cancel and recycle, no hard timeout,
 
+    _breaker_requeue_state: Dict[str, Any] = {"done": False, "ok": False}
+
     async def _one_locked(engine_name: str, inner_deadline: float) -> Optional[Dict]:
         async with bundle_sem:
-            return await self._execute_engine_check({
+            _sub_task = {
                 **task,
                 "type": "engine_check",
                 "engine": engine_name,
                 "_bundle_inner_deadline_ts": float(inner_deadline),
-            })
+                # R17c：同 bundle 的多个子引擎共享同一 requeue 状态，避免对同一 task_id 重复 retry_task
+                "_breaker_requeue_state": _breaker_requeue_state,
+            }
+            _sub_res = await self._execute_engine_check(_sub_task)
+            if _sub_task.get("_breaker_requeued") or _breaker_requeue_state.get("ok"):
+                task["_breaker_requeued"] = True
+            return _sub_res
 
     gather_task = asyncio.gather(*(_run_one(name) for name in engines), return_exceptions=False)
     try:
@@ -1683,6 +1699,9 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
         with contextlib.suppress(asyncio.CancelledError):
             await gather_task
         raise
+    if task.get("_breaker_requeued"):
+        # R17c：有子引擎撞上熔断并已把本任务挂回队列 ⇒ 不产出半截 bundle 结论，也不消费任务
+        return None
     local_results = [
         {"engine": name, "result": result}
         for name, result in zip(engines, results)
@@ -3824,6 +3843,10 @@ def _mark_echo_technical_proof(finding: Dict) -> bool:
 
 
 async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
+    try:
+        task.pop("_breaker_requeued", None)  # R17c：每次进入该检查先清旧标记
+    except Exception:  # noqa: BLE001 - 标记清理失败不影响执行
+        pass
     engine_name = task.get("engine")
     target = task.get("target", self.target)
     if task.get("signed_url"):
@@ -3914,6 +3937,48 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
     # However, it will be recorded as ran/0 —— which reads as 'checked, no vulnerabilities'. Change to skipped + reason (retryable),
     _starve = _evidence_starve_reason(target, normal_resp)
     if _starve:
+        # R17c：熔断是**可恢复的瞬时饥饿** —— 不消费任务，挂回队列 + 有界重试（最多 3 次）。
+        # 旧行为在熔断期把任务直接记 skipped（natas13 实测 6,364 条 skipped(breaker)），
+        # 冷却结束后本可跑到的引擎必须重新获得机会。
+        if (_starve == _STARVE_BREAKER
+                and not task.get("_no_breaker_requeue")
+                and int(task.get("_breaker_retries") or 0) < 3):
+            _bq = getattr(self, "task_queue", None)
+            _b_retry = getattr(_bq, "retry_task", None) if _bq is not None else None
+            _b_tid = task.get("task_id")
+            _b_hard_closed = int(getattr(_bq, "_admission_min_priority", 0) or 0) >= 99
+            _b_state = task.get("_breaker_requeue_state")
+            _b_claimed = False
+            if isinstance(_b_state, dict):
+                if _b_state.get("done"):
+                    # 同 bundle 的兄弟引擎已认领本次挂起（正在等冷却 / 已重入队）⇒ 本子任务直接退场
+                    return None
+                _b_state["done"] = True
+                _b_claimed = True
+            _b_ok = False
+            if _b_tid and callable(_b_retry) and not _b_hard_closed:
+                try:
+                    from vulnclaw.core.utils import http_breaker_remaining as _hbr
+                    _b_remain = float(_hbr(str(target)) or 0.0)
+                except Exception:  # noqa: BLE001
+                    _b_remain = 0.0
+                # 先等冷却（有界 10s）再重入队：等待期间任务不占堆条目，别的 worker 不会提前抢到它重复烧额度
+                await asyncio.sleep(min(max(_b_remain, 0.0), 10.0))
+                try:
+                    _b_ok = bool(await _b_retry(str(_b_tid), reason="http_breaker"))
+                except Exception:  # noqa: BLE001 - 重试失败退回原 skipped 口径
+                    _b_ok = False
+            if _b_ok:
+                if isinstance(_b_state, dict):
+                    _b_state["ok"] = True
+                task["_breaker_requeued"] = True
+                task["_breaker_retries"] = int(task.get("_breaker_retries") or 0) + 1
+                logger.info(
+                    f"   ⏳ [熔断挂起] {engine_name} @ {target} → 任务回队列"
+                    f"（第 {task['_breaker_retries']}/3 次，剩余冷却 {_b_remain:.0f}s）")
+                return None
+            if _b_claimed and isinstance(_b_state, dict):
+                _b_state["done"] = False
         self._starved_engine_skips = int(getattr(self, "_starved_engine_skips", 0) or 0) + 1
         _logged = getattr(self, "_starved_logged", None)
         if _logged is None:

@@ -195,6 +195,8 @@ class PrioritizedTask:
     max_retries: int = field(compare=False, default=3)
     # Default 0 ⇒ __lt__ is equivalent to the old implementation character by character when there is no boost (zero regression).
     boost: int = field(compare=False, default=0)
+    # R17c：熔断挂起专用重试预算（≤ max_retries），不挤占瞬态重试的 retry_count。
+    breaker_retries: int = field(compare=False, default=0)
 
     @property
     def rank(self) -> int:
@@ -1214,6 +1216,28 @@ class SmartTaskQueue:
                         reason="retry_refused_engine_bug", retry_count=task.retry_count),
                 )
                 return False
+            _reason = str(reason or "transient")
+            if _reason == "http_breaker":
+                # R17c：熔断挂起预算独立于 retry_count（否则 3 次挂起后任务会先被
+                # get_next_full 以 retry_exhausted 丢弃，永远走不到 coverage=skipped 记账）。
+                if task.breaker_retries >= task.max_retries:
+                    self._stats["breaker_retry_refused"] = int(
+                        self._stats.get("breaker_retry_refused", 0) or 0) + 1
+                    return False
+                task.breaker_retries += 1
+                self._stats["total_retried"] += 1
+                heapq.heappush(self._queue, task)
+                ledger_emit(
+                    "enqueued",
+                    task_id=task_id,
+                    **_ledger_task_fields(task.task_data, task.priority),
+                    detail=self._ledger_queue_detail(
+                        retry=True, retry_count=task.retry_count,
+                        breaker_retries=task.breaker_retries,
+                        retry_reason="http_breaker",
+                    ),
+                )
+                return True
             if task.retry_count >= task.max_retries:
                 return False
 
@@ -1228,7 +1252,7 @@ class SmartTaskQueue:
                 **_ledger_task_fields(task.task_data, task.priority),
                 detail=self._ledger_queue_detail(
                     retry=True, retry_count=task.retry_count,
-                    retry_reason=str(reason or "transient"),
+                    retry_reason=_reason,
                 ),
             )
             return True

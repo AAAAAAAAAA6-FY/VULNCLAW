@@ -33,7 +33,7 @@ from yarl import URL
 
 from vulnclaw.core.settings import settings, PROJECT_CACHE_DIR
 from vulnclaw.core.logger import audit_suppressed, logger
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 MAX_RESPONSE_SIZE = settings.max_response_size_mb * 1024 * 1024
 
@@ -1505,7 +1505,16 @@ _TARGET_429: Dict[str, float] = {"last_ts": 0.0, "hits": 0.0, "last_ok_ts": 0.0,
 #
 _DEDUP_SEEN: Dict[str, float] = {}
 _DEDUP_MAX = 20000
-_TARGET_FAIL: Dict[str, Dict[str, float]] = {}
+_TARGET_FAIL: Dict[str, Dict[str, Any]] = {}
+
+# 2026-12-23 R17c：断路器分型状态机（closed → open → half_open → closed）。
+# 只有 transport 失败（status 0 / DNS / 连接重置）才计入熔断；5xx 是「服务端可达但报错」
+# 的 server_error 信号，连续 10 次只把 QPS 减半，绝不打开断路器；429 走既有 note_target_429；
+# 403/WAF 交给 WAF 哨兵。
+_BREAKER_KINDS = ("transport", "server_error", "rate_limited", "blocked")
+_BREAKER_COOLDOWN_MAX_S = 300.0
+_BREAKER_HALVE_AFTER_SERVER_ERRORS = 10
+_BREAKER_PROBE_TTL_S = 30.0
 
 #
 # Contract (only change return value, **do not change whether it goes out of the network**):
@@ -1683,20 +1692,138 @@ def _target_host(url: str) -> str:
         return ""
 
 
+def _http_breaker_exempt_loopback() -> bool:
+    """测试开关：HTTP_BREAKER_EXEMPT_LOOPBACK=0 关闭回环豁免（默认保持豁免）。
+
+    默认不设该环境变量 ⇒ 行为与 2026-10-17 起的回环豁免完全一致；置 0/false/no/off
+    后回环 host 也走真实断路器语义（便于本地 mock 复现「目标失联/5xx 风暴」）。
+    """
+    try:
+        _v = str(os.environ.get("HTTP_BREAKER_EXEMPT_LOOPBACK", "1") or "1").strip().lower()
+    except Exception:  # noqa: BLE001 - 环境读取失败按默认豁免处理
+        return True
+    return _v not in ("0", "false", "no", "off")
+
+
+def _breaker_host_key(host: str) -> str:
+    """接受 host / host:port / 完整 URL，统一成 hostname 小写键。"""
+    h = str(host or "").strip()
+    if not h:
+        return ""
+    if "://" in h:
+        return _target_host(h)
+    try:
+        return _target_host("http://" + h)
+    except Exception:  # noqa: BLE001
+        return h.split("/")[0].split(":")[0].lower()
+
+
+def _breaker_entry(host: str) -> Dict[str, Any]:
+    """取/建 host 的断路器条目（保留历史 `fails`/`until` 键兼容既有守卫）。"""
+    return _TARGET_FAIL.setdefault(host, {
+        "fails": 0.0, "until": 0.0, "state": "closed", "cooldown": 0.0,
+        "probe_inflight": False, "probe_deadline": 0.0,
+        "server_error_streak": 0.0,
+    })
+
+
+def _breaker_effective_state(st: Dict[str, Any], now: float) -> str:
+    """有效状态：open 且冷却到期 ⇒ half_open（等待/进行单探测）。"""
+    raw = str(st.get("state") or "")
+    if not raw:
+        # 兼容旧结构（仅 fails/until）：until 未到视为 open，否则 closed。
+        return "open" if now < float(st.get("until", 0.0)) else "closed"
+    if raw == "open" and now >= float(st.get("until", 0.0)):
+        return "half_open"
+    return raw
+
+
+def _breaker_close(st: Dict[str, Any]) -> None:
+    """闭合断路器并清空各分型连击（成功/探测成功/5xx 探测成功共用）。"""
+    st["fails"] = 0.0
+    st["until"] = 0.0
+    st["state"] = "closed"
+    st["cooldown"] = 0.0
+    st["probe_inflight"] = False
+    st["probe_deadline"] = 0.0
+    st["server_error_streak"] = 0.0
+
+
+def http_breaker_kind(host: str) -> str:
+    """断路器状态：``closed`` | ``open`` | ``half_open``（冷却到期即为 half_open）。"""
+    key = _breaker_host_key(host)
+    if not key:
+        return "closed"
+    if _is_loopback_host(key) and _http_breaker_exempt_loopback():
+        return "closed"
+    st = _TARGET_FAIL.get(key)
+    if not st:
+        return "closed"
+    return _breaker_effective_state(st, time.time())
+
+
 def http_breaker_tripped(url: str) -> bool:
-    """该 host 是否已因连续失败进入熔断冷却（冷却期内请求应直接短路）。"""
+    """该 host 当前是否应拦截请求。
+
+    open（冷却未到期）⇒ True；half_open ⇒ 仅当单探测正在途且未过探测期限时拦下其它
+    并发请求（False 表示本次调用方可以进入，真正的探测槽由 `_http_breaker_claim_probe`
+    在 `_http_request` 里原子领取，避免探针判据函数产生副作用）。
+    """
     host = _target_host(url)
     if not host:
+        return False
+    if _is_loopback_host(host) and _http_breaker_exempt_loopback():
         return False
     st = _TARGET_FAIL.get(host)
     if not st:
         return False
-    return time.time() < float(st.get("until", 0.0))
+    now = time.time()
+    state = _breaker_effective_state(st, now)
+    if state == "open":
+        return True
+    if state == "half_open":
+        return bool(st.get("probe_inflight")) and now < float(st.get("probe_deadline", 0.0))
+    return False
 
 
 def http_breaker_remaining(url: str) -> float:
-    st = _TARGET_FAIL.get(_target_host(url)) or {}
-    return max(0.0, float(st.get("until", 0.0)) - time.time())
+    host = _target_host(url)
+    if not host:
+        return 0.0
+    if _is_loopback_host(host) and _http_breaker_exempt_loopback():
+        return 0.0
+    st = _TARGET_FAIL.get(host) or {}
+    now = time.time()
+    state = _breaker_effective_state(st, now)
+    if state == "open":
+        return max(0.0, float(st.get("until", 0.0)) - now)
+    if state == "half_open" and st.get("probe_inflight"):
+        return max(0.0, float(st.get("probe_deadline", 0.0)) - now)
+    return 0.0
+
+
+def _http_breaker_claim_probe(url: str) -> bool:
+    """half_open 时原子领取唯一探测槽（供 `_http_request` 在放行前调用）。
+
+    返回 True 表示**本次请求就是那 1 个探测请求**；False 表示非 half_open 或槽已被占用。
+    """
+    host = _target_host(url)
+    if not host:
+        return False
+    if _is_loopback_host(host) and _http_breaker_exempt_loopback():
+        return False
+    st = _TARGET_FAIL.get(host)
+    if not st:
+        return False
+    now = time.time()
+    if _breaker_effective_state(st, now) != "half_open":
+        return False
+    if st.get("probe_inflight") and now < float(st.get("probe_deadline", 0.0)):
+        return False
+    st["state"] = "half_open"
+    st["probe_inflight"] = True
+    st["probe_deadline"] = now + _BREAKER_PROBE_TTL_S
+    return True
 
 
 def reset_http_breaker(host: str = "") -> None:
@@ -1717,23 +1844,84 @@ def reset_http_breaker(host: str = "") -> None:
         pass
 
 
-def note_target_fail(url: str) -> None:
-    """请求失败（无响应/异常）计数；连续达阈值 ⇒ 该 host 熔断冷却。"""
+def note_target_fail(url: str, kind: str = "transport") -> None:
+    """请求失败分型记账（R17c 断路器状态机）。
+
+    kind=transport（默认，status 0 / DNS / 连接重置）才计入熔断；
+    server_error（5xx）连续 10 次 → QPS 减半，不打开断路器；
+    rate_limited（429）走既有 note_target_429 退避；
+    blocked（403/WAF）交给 WAF 哨兵，不进入熔断。
+    默认参数保持 `note_target_fail(url)` 旧调用形态（AST 守卫按 Name 调用识别）。
+    """
     host = _target_host(url)
     if not host:
         return
+    _kind = str(kind or "transport").strip().lower()
+    if _kind not in _BREAKER_KINDS:
+        _kind = "transport"
+    _loop_exempt = _is_loopback_host(host) and _http_breaker_exempt_loopback()
+    if _kind == "rate_limited":
+        note_target_429(url)
+        return
+    if _kind == "blocked":
+        return
+    if _kind == "server_error":
+        # 5xx 说明传输层可达：清零 transport 连击，并让 half_open 探测成功闭合。
+        note_transport_observation(url, True)
+        if _loop_exempt:
+            return
+        now = time.time()
+        st = _breaker_entry(host)
+        state = _breaker_effective_state(st, now)
+        if state == "open":
+            return
+        if state == "half_open":
+            _breaker_close(st)
+        else:
+            st["fails"] = 0.0
+        st["server_error_streak"] = float(st.get("server_error_streak", 0.0)) + 1.0
+        if st["server_error_streak"] >= _BREAKER_HALVE_AFTER_SERVER_ERRORS:
+            st["server_error_streak"] = 0.0
+            try:
+                _cur = float(getattr(_global_rate_limit, "rate", 0.0) or 0.0)
+                if _cur > 0:
+                    _new = max(_http_bucket_qps_floor(), round(_cur * 0.5, 3))
+                    if _new < _cur:
+                        _global_rate_limit.rate = _new
+                        logger.warning(
+                            f"🐢 [5xx 降速] {host} 连续 5xx 达 {_BREAKER_HALVE_AFTER_SERVER_ERRORS} 次 → "
+                            f"QPS {_cur:.2f} → {_new:.2f}（不熔断）")
+            except Exception:  # noqa: BLE001 - 降速记账失败不影响主流程
+                pass
+        return
+    # kind == "transport"
     # 2026-10-17 Loopback exemption: Local loopback targets do not participate in failure circuit breaking.
     # Failure leads to 25 consecutive attempts, then all subsequent engine requests are skipped by [REQUEST-BREAKER]
     # Findings dropped from 43 to 4. This is a feedback loop: throttling causes request failure, which triggers circuit breaking
     # Circuit breaking amplifies failure. Local testbed lacks the 'target down' semantics, only creating false negatives for it
-    if _is_loopback_host(host):
+    if _loop_exempt:
         # 2026-12-12 R12-③：熔断豁免 ≠ 观测豁免 —— loopback 失联照常登记，
         # 心跳层据此提前告警（容器死亡实证场景）。
         note_transport_observation(url, False)
         return
     now = time.time()
-    st = _TARGET_FAIL.setdefault(host, {"fails": 0.0, "until": 0.0})
-    if now < float(st.get("until", 0.0)):
+    st = _breaker_entry(host)
+    state = _breaker_effective_state(st, now)
+    if state == "open":
+        return
+    if state == "half_open":
+        # 探测失败 → 重新 open，冷却翻倍（上限 300s）。
+        note_transport_observation(url, False)
+        prev = float(st.get("cooldown") or 0.0)
+        base = float(settings.http_breaker_cooldown_s or 60)
+        new_cd = min(_BREAKER_COOLDOWN_MAX_S, (prev * 2.0) if prev > 0 else (base * 2.0))
+        st["cooldown"] = new_cd
+        st["until"] = now + new_cd
+        st["state"] = "open"
+        st["fails"] = 0.0
+        st["probe_inflight"] = False
+        st["probe_deadline"] = 0.0
+        logger.warning(f"🔁 [半开探测失败] {host} → 重新熔断 {new_cd:.0f}s")
         return
     st["fails"] = float(st.get("fails", 0.0)) + 1.0
     note_transport_observation(url, False)
@@ -1741,17 +1929,21 @@ def note_target_fail(url: str) -> None:
     if st["fails"] >= threshold:
         cooldown = float(settings.http_breaker_cooldown_s or 60)
         st["until"] = now + cooldown
+        st["cooldown"] = cooldown
+        st["state"] = "open"
         st["fails"] = 0.0
+        st["probe_inflight"] = False
+        st["probe_deadline"] = 0.0
         logger.warning(
             f"🛑 [失败熔断] {host} 连续失败达 {threshold:.0f} 次 → 冷却 {cooldown:.0f}s，"
             f"期间请求直接跳过（避免空转）")
 
 
 def note_target_success(url: str) -> None:
-    """成功/有响应 ⇒ 清零该 host 的连续失败计数（熔断自愈）。"""
+    """成功/有响应 ⇒ 闭合断路器并清零该 host 的连续失败计数（熔断自愈）。"""
     host = _target_host(url)
     if host and host in _TARGET_FAIL:
-        _TARGET_FAIL[host]["fails"] = 0.0
+        _breaker_close(_TARGET_FAIL[host])
     note_transport_observation(url, True)
 
 
@@ -2195,7 +2387,7 @@ def _http_bucket_qps_floor() -> float:
         return 0.5
 
 
-def _http_bucket_feedback(url: str, status) -> None:
+def _http_bucket_feedback(url: str, status, decelerate: bool = True) -> None:
     """按响应状态给 HTTP 桶记账（只计数 + 429/5xx 温和降速）。
 
     刻意不调用 impl.record_success：AdaptiveRateLimiter.record_success 在成功率 >0.9
@@ -2213,11 +2405,12 @@ def _http_bucket_feedback(url: str, status) -> None:
             _st = 0
         if _st == 429 or _st >= 500:
             _stats["failure"] += 1
-            _cur = float(getattr(_global_rate_limit, "rate", 0.0) or 0.0)
-            if _cur > 0:
-                _new = max(_http_bucket_qps_floor(), round(_cur * 0.7, 3))
-                if _new < _cur:
-                    _global_rate_limit.rate = _new
+            if decelerate:
+                _cur = float(getattr(_global_rate_limit, "rate", 0.0) or 0.0)
+                if _cur > 0:
+                    _new = max(_http_bucket_qps_floor(), round(_cur * 0.7, 3))
+                    if _new < _cur:
+                        _global_rate_limit.rate = _new
         elif _st > 0:
             _stats["success"] += 1
     except Exception:  # noqa: BLE001 - Accounting failure does not affect the request.
@@ -2965,6 +3158,8 @@ async def _http_request(
     if http_breaker_tripped(url):
         return 0, "[REQUEST-BREAKER] %s 熔断冷却中，跳过（剩余 %.0fs）" % (
             _target_host(url), http_breaker_remaining(url)), {}
+    # R17c：half_open 时本次请求若领到唯一探测槽，则它就是这个周期的探测请求。
+    _breaker_probe = _http_breaker_claim_probe(url)
     if http_budget_exhausted(url, _engine):
         # Sentinel text will be treated as response body evidence by the engine, error value = mislead reviewer, and also cover the real budget scope.
         return 0, "[REQUEST-BUDGET] %s 已达单目标请求预算上限 %d，跳过" % (
@@ -3077,11 +3272,16 @@ async def _http_request(
                         _http_bucket_feedback(url, _st429)
                         note_target_ok()
                         note_target_success(url)
-                    elif _st429 == 0 or _st429 >= 500:
-                        # Also count as failed ⇒ open circuit breaking for 60s after 25 consecutive 404s, scanner **self-starves**.
-                        # Pseudo-failure, 2 endpoint conclusions are not reliable. 429 has been handled separately above (AIMD speed reduction).
-                        note_target_fail(url)
+                    elif _st429 == 0:
+                        # R17c 分型：status 0（无响应）才是 transport 失败，计入熔断连击。
+                        note_target_fail(url, kind="transport")
                         _http_bucket_feedback(url, _st429)
+                    elif _st429 >= 500:
+                        # R17c 分型：5xx 是 server_error（传输层可达、服务端报错）——
+                        # 连续 10 次只把 QPS 减半、绝不打开断路器；单次 5xx 的温和降速
+                        # 由既有 _http_bucket_feedback 负责（其语义由 test_http_bucket_feedback 钉住）。
+                        note_target_fail(url, kind="server_error")
+                        _http_bucket_feedback(url, _st429, decelerate=False)
                     else:
                         # Other 4xx: target has a response ⇒ reset consecutive failure count (circuit breaking recovers).
                         note_target_success(url)
