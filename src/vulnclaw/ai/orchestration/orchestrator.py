@@ -2001,6 +2001,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         # See docs/records/incidents/2026-09-19-global-scan-batch-swallowed.md —— `_execute_global_scan` is called with `_add_finding(r, engine_name)` with two parameters, but the original signature only had finding ⇒ TypeError is swallowed by the outer `except Exception` as "Global scan *** failed", and the **entire** results of this engine**batch** are not stored (production log evidence: cors / open_redirect / dns_security). Now it is changed to an optional source parameter and filled back according to the caller's original intention, with no change in behavior for single parameter callers.
         if source and isinstance(finding, dict):
             finding.setdefault("source", source)
+        self._funnel_bump("engine_hits")
         # 2026-11-19：出处兜底标注。**不做判定**，只回答"这条结论有没有工具背书"：
         # 没有 judged_by 的一律记 builtin:<source|engine>，报告里的 tool/builtin 比例
         # 因此是实测覆盖率（口径见 core/tool_triage.py）。工具路径早已自行标 tool:<name>。
@@ -2100,6 +2101,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                                     "type": str(finding.get("type") or "")[:80]})
             except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 pass
+            self._funnel_bump("dropped", 1, "dedup_key")
         if key not in self._finding_keys:
             self._finding_keys.add(key)
             try:

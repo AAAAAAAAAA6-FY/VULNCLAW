@@ -1023,6 +1023,125 @@ def split_severity_by_verdict(findings) -> tuple[dict, dict]:
     return sc_conf, vs
 
 
+def _finalize_report_sections(orch, report: Dict) -> Dict:
+    """R17e: build the four report sections, funnel and confirmation stats.
+
+    Pure post-processing on the assembled report dict: never raises, never
+    reorders ``vulnerabilities``; every failure degrades to skipping the field.
+    """
+    if not isinstance(report, dict):
+        return report
+    try:
+        from vulnclaw.core.confirmation import (
+            build_evidence_bundle as _build_bundle,
+        )
+        from vulnclaw.core.confirmation import classify as _cf_classify
+        from vulnclaw.core.finding_schema import (
+            KIND_ADVISORY as _KIND_ADVISORY,
+        )
+        from vulnclaw.core.finding_schema import classify_finding_kind as _kind_of
+    except Exception:  # noqa: BLE001 - dependency missing: skip the whole block
+        return report
+    try:
+        vulns = [v for v in (report.get("vulnerabilities") or [])
+                 if isinstance(v, dict)]
+        confirmed: list = []
+        advisories: list = []
+        fam_counter: Dict[str, int] = {}
+        ai_dissent = 0
+        safe_verify_executed = 0
+        for v in vulns:
+            cf = v.get("confirmation")
+            if not isinstance(cf, dict) or not cf:
+                try:
+                    cf = _cf_classify(v)
+                    v["confirmation"] = cf
+                except Exception:  # noqa: BLE001
+                    cf = {}
+            if isinstance(cf, dict):
+                if cf.get("ai_dissent"):
+                    ai_dissent += 1
+                _fam = str(cf.get("family") or "unknown")
+                fam_counter[_fam] = fam_counter.get(_fam, 0) + 1
+            if v.get("technical_verification"):
+                safe_verify_executed += 1
+            _vd = str(v.get("verdict") or "")
+            if _vd == "confirm":
+                try:
+                    v.setdefault("evidence_bundle", _build_bundle(v))
+                except Exception:  # noqa: BLE001
+                    pass
+                confirmed.append(v)
+            elif _kind_of(v) == _KIND_ADVISORY:
+                advisories.append(v)
+            if _vd == "pending_review" or "待人工复核" in str(v.get("ai_verdict") or ""):
+                _miss = list(cf.get("missing") or []) if isinstance(cf, dict) else []
+                if _miss:
+                    v.setdefault("missing_checks", _miss)
+        pending_entries = [e for e in (report.get("pending_review") or [])
+                           if isinstance(e, dict)]
+        for e in pending_entries:
+            if e.get("missing_checks"):
+                continue
+            try:
+                _src = e.get("finding") if isinstance(e.get("finding"), dict) else e
+                _miss2 = list(_cf_classify(_src).get("missing") or [])
+                if _miss2:
+                    e["missing_checks"] = _miss2
+            except Exception:  # noqa: BLE001
+                pass
+        uncovered_rows: list = []
+        _ubs = report.get("unreachable_business_surfaces")
+        if isinstance(_ubs, dict):
+            for _kind in ("auth_gated", "rate_limited", "server_error", "no_response"):
+                _rows = _ubs.get(_kind)
+                if not isinstance(_rows, list):
+                    continue
+                for _row in _rows:
+                    if isinstance(_row, dict):
+                        uncovered_rows.append({
+                            "asset": str(_row.get("endpoint") or _row.get("url") or "")[:200],
+                            "status": _row.get("status"),
+                            "reason": _kind,
+                        })
+        _f = getattr(orch, "_funnel", None)
+        _f = _f if isinstance(_f, dict) else {}
+        _dropped = _f.get("dropped") if isinstance(_f.get("dropped"), dict) else {}
+        dropped_top = [{"reason": k, "count": int(v)}
+                       for k, v in sorted(_dropped.items(), key=lambda kv: -int(kv[1]))[:8]]
+        _starved = int(getattr(orch, "_starved_engine_skips", 0) or 0)
+        skipped_top = ([{"reason": "engine_starved", "count": _starved}]
+                       if _starved else [])
+        _atl = report.get("ai_token_ledger")
+        _ai_calls = int((_atl or {}).get("calls") or 0) if isinstance(_atl, dict) else 0
+        report["sections"] = {
+            "confirmed": confirmed,
+            "pending_review": pending_entries,
+            "advisories": advisories,
+            "uncovered": uncovered_rows,
+        }
+        report["confirmed_vulnerabilities"] = confirmed
+        report["funnel"] = {
+            "tasks_generated": int(report.get("total_tasks") or 0),
+            "tasks_executed": int(report.get("processed_tasks") or 0),
+            "engine_hits": int(_f.get("engine_hits") or 0),
+            "queued_verify": int(_f.get("queued_for_verify") or 0),
+            "confirmed": len(confirmed),
+            "pending": len(pending_entries),
+            "dropped_top": dropped_top,
+            "skipped_top": skipped_top,
+        }
+        report["confirmation_stats"] = {
+            "safe_verify_executed": safe_verify_executed,
+            "ai_calls": _ai_calls,
+            "ai_dissent": ai_dissent,
+            "by_family": dict(fam_counter),
+        }
+    except Exception as _exc:  # noqa: BLE001 - sections must never break the report
+        logger.debug(f"[report] four sections skipped: {_exc}")
+    return report
+
+
 async def _generate_report(self) -> Dict:
     from vulnclaw.core.scanner import get_engine_inventory
 
@@ -1506,6 +1625,7 @@ async def _generate_report(self) -> Dict:
     _register_review_manifest_file(self, report)
     # **Must be done after deduplication** (see above 'P1-6 Deduplication Closure' block): otherwise, the same vulnerability will be counted as multiple cases.
     _attach_adjudication_queue(self, report)
+    _finalize_report_sections(self, report)
     return report
 
 # ==========================================================================

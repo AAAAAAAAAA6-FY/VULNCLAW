@@ -2333,12 +2333,65 @@ def render_pending_review_section(vulns: List[Dict], report_data: Optional[Dict]
             <div><strong>URL:</strong> <a href="{vu}" target="_blank">{vu}</a></div>
             {f'<div><strong>参数:</strong> {vp}</div>' if vp else ''}
             <div><strong>复核原因:</strong> {verdict}</div>
+            {f'<div><strong>缺失检查项 (missing_checks):</strong> {html_escape.escape(", ".join(str(_mc) for _mc in (v.get("missing_checks") or [])))}</div>' if v.get("missing_checks") else ''}
             <div><strong>证据:</strong>
                 <pre style="background:#f8f9fa; padding:6px; border-radius:4px; overflow-x:auto; white-space:pre-wrap; word-wrap:break-word; max-height:150px; font-size:12px; margin:4px 0;">{ev}</pre>
             </div>
         </li>''')
     parts.append("</ul>")
     return "".join(parts)
+
+def _render_funnel_line(report_data: Dict) -> str:
+    """R17e: one-line funnel overview (only rendered when report carries funnel)."""
+    import html as _he
+
+    f = (report_data or {}).get("funnel")
+    if not isinstance(f, dict):
+        return ""
+
+    def _n(key: str) -> int:
+        try:
+            return int(f.get(key) or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    drops = [d for d in (f.get("dropped_top") or []) if isinstance(d, dict)]
+    drop_txt = ", ".join(
+        "%s=%s" % (_he.escape(str(d.get("reason") or "")), _he.escape(str(d.get("count"))))
+        for d in drops[:5]) or "无"
+    return (
+        '<div id="funnel-line" style="background:#f8f9fa;border:1px solid #e9ecef;'
+        'border-radius:6px;padding:10px 14px;margin:16px 0;font-size:13px;color:#333;">'
+        '<b>🧾 命中漏斗：</b>任务生成 %d ｜ 执行 %d ｜ 引擎命中 %d ｜ 进验证 %d ｜ '
+        '已确认 %d ｜ 待复核 %d ｜ 丢弃Top: %s</div>'
+        % (_n("tasks_generated"), _n("tasks_executed"), _n("engine_hits"),
+           _n("queued_verify"), _n("confirmed"), _n("pending"), drop_txt)
+    )
+
+
+def _render_uncovered_section(report_data: Dict) -> str:
+    """R17e: uncovered surfaces table (only rendered when rows exist)."""
+    import html as _he
+
+    rows = [r for r in (((report_data or {}).get("sections") or {}).get("uncovered") or [])
+            if isinstance(r, dict)]
+    if not rows:
+        return ""
+    trs = "".join(
+        "<tr><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+            _he.escape(str(r.get("asset") or "")),
+            _he.escape(str(r.get("status") if r.get("status") is not None else "")),
+            _he.escape(str(r.get("reason") or "")),
+        ) for r in rows[:50])
+    return (
+        '<h2 id="uncovered">🚧 未覆盖面（%d）</h2>'
+        '<p style="color:#666;font-size:13px;">以下资产/接口本轮未覆盖成功'
+        '（被拒/限流/错误/无响应）；「未测到」不等于「没问题」。</p>'
+        '<table border="1" cellpadding="6" cellspacing="0" '
+        'style="border-collapse:collapse;font-size:13px">'
+        '<tr><th>asset</th><th>status</th><th>reason</th></tr>%s</table>' % (len(rows), trs)
+    )
+
 
 def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """渲染 HTML 报告内容 - 修复：证据截断"""
@@ -2356,6 +2409,9 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     low = len([v for v in vulns if v.get('severity') == 'Low'])
     info = len([v for v in vulns if v.get('severity') == 'Info'])
     pending_review = len([v for v in vulns if _is_pending_review(v)])
+    confirmed_count = len(enhanced_report.get("confirmed_vulnerabilities") or [])
+    funnel_html = _render_funnel_line(enhanced_report)
+    uncovered_html = _render_uncovered_section(enhanced_report)
     # 2026-11-22: manual_review=True 独立计数（引擎降权信号，与待人工复核并排展示）
     manual_review_count = len([v for v in vulns if v.get("manual_review")])
 
@@ -2454,6 +2510,23 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
                              f'overflow-x:auto; white-space:pre-wrap; word-wrap:break-word; font-size:12px; '
                              f'margin:4px 0;">{html_escape.escape(str(_oob.get("curl")))}</pre>')
 
+        # R17e: evidence bundle block (only for findings carrying one)
+        bundle_html = ""
+        _bundle = v.get("evidence_bundle")
+        if isinstance(_bundle, dict) and _bundle.get("sha256"):
+            _ck = _bundle.get("checks") or {}
+            _ck_items = "".join(
+                '<span style="display:inline-block;background:#e2e3e5;color:#333;'
+                'border-radius:3px;padding:1px 6px;font-size:11px;margin-right:4px;">'
+                + html_escape.escape(str(_k)) + '</span>'
+                for _k in sorted(_ck.keys()))
+            bundle_html = (
+                '<details style="margin-top:6px;"><summary style="cursor:pointer; '
+                'color:#007bff;">📦 证据包 (evidence_bundle)</summary>'
+                + ('<p style="margin:4px 0;"><strong>checks:</strong> ' + _ck_items + '</p>' if _ck_items else '')
+                + '<p style="margin:4px 0;"><strong>sha256:</strong> <code>'
+                + html_escape.escape(str(_bundle.get("sha256"))) + '</code></p></details>')
+
         vuln_items_html.append(f'''
         <div class="vuln-item vuln-{sev_class}" data-severity="{sev_class}" data-type="{html_escape.escape(vuln_type_raw.lower())}">
             <strong>🔹 {vuln_type}</strong>
@@ -2481,6 +2554,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
                 <summary style="cursor:pointer; color:#007bff;">🛡️ 修复建议（{remediation["cwe"]} / {remediation["owasp"]}）</summary>
                 <p style="margin:6px 0;">{html_escape.escape(remediation["fix"])}</p>
             </details>
+            {bundle_html}
         </div>
         ''')
 
@@ -2645,6 +2719,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
             <div class="summary-card"><div class="number">{vuln_count}</div>漏洞总数</div>
             <div class="summary-card"><div class="number" style="color:red">{critical}</div>严重</div>
             <div class="summary-card"><div class="number" style="color:red">{high}</div>高</div>
+            <div class="summary-card"><div class="number" style="color:#28a745">{confirmed_count}</div>已确认</div>
             <div class="summary-card"><div class="number" style="color:orange">{medium}</div>中</div>
             <div class="summary-card"><div class="number">{low}</div>低</div>
             <div class="summary-card"><div class="number">{info}</div>信息</div>
@@ -2657,6 +2732,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         {evidence_quality_html}
         {judge_provenance_html}
         {queue_admission_html}
+        {funnel_html}
         {chains_html}
 
         {lifecycle_block}
@@ -2709,6 +2785,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         <div id="vulnList">{vuln_section}</div>
 
         {_adv_html}
+        {uncovered_html}
         {poc_artifacts_html}
 
         {source_attribution_html}
