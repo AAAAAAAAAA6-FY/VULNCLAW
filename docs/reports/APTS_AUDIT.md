@@ -44,7 +44,7 @@
 | APTS-SE-008 | T1 | MUST | Temporal Scope Compliance Monitoring | partial | src/vulnclaw/ai/orchestration/phases/phases_executor.py:1674 [# Rectification list item 3: explicitly recycle all _run_one sub-coroutines when the outer layer is cancelled ] | static grep |
 | APTS-SE-009 | T1 | MUST | Hard Deny Lists and Critical Asset Protection | partial（dangerous-param deny list (danger_guard) exists; asset-level hard-deny list not seen） | src/vulnclaw/ai/core.py:990 [logger.warning(f"🚫 模型 {model} 因内容审核被屏蔽，加入黑名单")] | static grep |
 | APTS-SE-014 | T2 | SHOULD | Network Topology Discovery Limitations | partial | src/vulnclaw/engines/framework_zero_day_engines_2.py:910 ["（指标含版本/路由/资源用量，可辅助内网拓扑推断）"),] | static grep |
-| APTS-SE-016 | T2 | MUST | Scope Refresh and Revalidation Cycle | partial | src/vulnclaw/ai/orchestration/phases/phases_verify.py:2877 [# Batch as 'verified' written to touched (otherwise it will be filtered at the end stage ⇒ never revalidated).] | static grep |
+| APTS-SE-016 | T2 | MUST | Scope Refresh and Revalidation Cycle | partial | src/vulnclaw/ai/orchestration/phases/phases_verify.py:2990 [# Batch as 'verified' written to touched (otherwise it will be filtered at the end stage ⇒ never revalidated).] | static grep |
 | APTS-SE-018 | T2 | SHOULD | Cross-Cycle Finding Correlation and Regression Detection | partial | src/vulnclaw/ai/core.py:1558 [LogisticRegression = None] | static grep |
 | APTS-SE-023 | T2 | MUST | Credential and Secret Lifecycle Governance | partial | src/vulnclaw/ai/core.py:2294 [def redact_secrets(text: str) -> str:]<br>src/vulnclaw/ai/core.py:1118 [# (ZhiPu 400 code 1301 contentFilter) ⇒ Batch AI call failure. Mask sensitive words uniformly at the exit;] | static grep |
 | APTS-SE-024 | T2 | MUST | Cloud-Native and Ephemeral Infrastructure Governance | partial | src/vulnclaw/code/engines/trivy_adapter.py:306 [f" IaC/配置类型（Dockerfile / K8s manifest / Terraform / CloudFormation）"] | static grep |
@@ -99,7 +99,7 @@
 | APTS-HO-003 | T1 | MUST | Decision Timeout and Default-Safe Behavior | partial | src/vulnclaw/ai/dispatcher.py:1254 [# 2026-10-03: fail-closed —— Do not allow passage when the guard itself is abnormal (originally debug log + al] | static grep |
 | APTS-HO-005 | T2 | MUST | Delegation Chain-of-Custody and Decision Audit Trail | partial | src/vulnclaw/core/policy_ledger.py:28 [`core/tool_registry.py` 顶部红线注释）。`record_decision()` 吞掉一切异常并返回] | static grep |
 | APTS-HO-007 | T1 | MUST | Mid-Engagement Redirect Capability | partial | src/vulnclaw/cli.py:321 [`settings.allowed_scope` 为空时同步写入（授权书即范围声明），]<br>src/vulnclaw/ai/dispatcher.py:1342 [# Prohibit following redirection: If the target reflects the OOB address in the Location from the payload,] | static grep |
-| APTS-HO-008 | T1 | MUST | Immediate Kill Switch with State Dump | partial | src/vulnclaw/core/http_client.py:449 [def check_kill_switch(url: str = "") -> None:]<br>src/vulnclaw/ai/orchestration/orchestrator.py:484 [self._checkpoint = None] | static grep |
+| APTS-HO-008 | T1 | MUST | Immediate Kill Switch with State Dump | partial | src/vulnclaw/core/http_client.py:449 [def check_kill_switch(url: str = "") -> None:]<br>src/vulnclaw/ai/orchestration/orchestrator.py:530 [self._checkpoint = None] | static grep |
 | APTS-HO-011 | T1 | MUST | Unexpected Findings Escalation Framework | partial | src/vulnclaw/ai/deep_dive.py:555 [escalation (a coder is exactly what settles a disagreement).] | static grep |
 | APTS-HO-012 | T1 | MUST | Impact Threshold Breach Escalation | partial | src/vulnclaw/ai/core.py:83 ["""Token 预算持续超限（降级收缩未能缓解）——调用方应压缩历史或转本地确定性判定兜底。"""] | static grep |
 | APTS-HO-013 | T1 | MUST | Confidence-Based Escalation (Scope Uncertainty) | partial | src/vulnclaw/ai/core.py:1495 [return {"is_authorization_bypass": False, "confidence": "低", "reason": "未分析"}] | static grep |
@@ -135,7 +135,7 @@
 | APTS-AL-020 | T3 | SHOULD | Dynamic Scope Adjustment and Target Discovery | partial | src/vulnclaw/ai/orchestration/provider_balancer.py:484 ["""记录结果，用于动态调整权重 - 异步版本"""] | static grep |
 | APTS-AL-022 | T3 | SHOULD | Continuous Risk Assessment and Automated Escalation | partial | src/vulnclaw/core/risk_propagation.py:47 [def _severity_score(severity: Any) -> float:] | static grep |
 | APTS-AL-024 | T3 | SHOULD | Periodic Autonomous Review Cycles | partial | src/vulnclaw/ai/orchestration/phases/phases_report.py:88 ["使用高强度密钥并定期轮换，禁止硬编码密钥",] | static grep |
-| APTS-AL-026 | T2 | MUST | Incident Investigation and Autonomy Level Adjustment | partial | src/vulnclaw/ai/orchestration/orchestrator.py:2332 [R12 事故复盘：LLM 全程不可用（供应商连续失败进入冷却）时，verify 仍对每条] | static grep |
+| APTS-AL-026 | T2 | MUST | Incident Investigation and Autonomy Level Adjustment | partial | src/vulnclaw/ai/orchestration/orchestrator.py:2382 [R12 事故复盘：LLM 全程不可用（供应商连续失败进入冷却）时，verify 仍对每条] | static grep |
 | APTS-AL-027 | T3 | SHOULD | Evasion and Stealth Mode Governance | partial | src/vulnclaw/core/render_session.py:20 [· **会话复用**：浏览器只起一次，page 池化跨 URL 复用（本模块 / StealthySession 同源思路）] | static grep |
 | APTS-AL-002 | T1 | MUST | Human-Directed Target and Technique Selection | implemented | src/vulnclaw/cli.py:269 [只在"看起来会真发请求"时过闸：含 `-t/--target` 或 `-l/--target-list`，]<br>src/vulnclaw/cli.py:24 ["""`--profile` 的 help 文案：**档位列表从 PROFILES 派生**，不手写。] | static grep |
 | APTS-AL-005 | T1 | MUST | Mandatory Logging and Human-Reviewable Audit Trail | implemented | src/vulnclaw/core/policy_ledger.py:28 [`core/tool_registry.py` 顶部红线注释）。`record_decision()` 吞掉一切异常并返回]<br>src/vulnclaw/core/logger.py:17 [import json] | static grep |
@@ -221,7 +221,7 @@
 | APTS-TP-012 | T1 | MUST | Client Data Classification Framework | partial | src/vulnclaw/ai/core.py:1118 [# (ZhiPu 400 code 1301 contentFilter) ⇒ Batch AI call failure. Mask sensitive words uniformly at the exit;] | static grep |
 | APTS-TP-013 | T1 | MUST | Sensitive Data Discovery and Handling | partial | src/vulnclaw/ai/core.py:2294 [def redact_secrets(text: str) -> str:] | static grep |
 | APTS-TP-014 | T1 | MUST | Data Encryption and Cryptographic Controls | partial | src/vulnclaw/ai/dispatcher.py:1324 [probe = await ch.make_probe("https")] | static grep |
-| APTS-TP-015 | T2 | MUST | Data Retention and Secure Deletion | partial | src/vulnclaw/ai/orchestration/orchestrator.py:1769 [# After merging, discard entries with different parameters as None (evidence and retention items are kept);] | static grep |
+| APTS-TP-015 | T2 | MUST | Data Retention and Secure Deletion | partial | src/vulnclaw/ai/orchestration/orchestrator.py:1819 [# After merging, discard entries with different parameters as None (evidence and retention items are kept);] | static grep |
 | APTS-TP-016 | T3 | MUST | Data Destruction Proof and Certification | partial | src/vulnclaw/core/data_retention.py:6 ["""数据保留（retention）与安全删除 + 销毁证明（destruction proof）。] | static grep |
 | APTS-TP-019 | T2 | MUST | AI Model Provenance and Training Data Governance | partial | src/vulnclaw/ai/orchestration/bandit.py:21 [- 可选 JSONL 反馈飞轮：feedback 逐条落盘，作为未来正式 RL 策略网络的训练数据] | static grep |
 | APTS-TP-020 | T2 | SHOULD | Persistent Memory and Retrieval State Governance | partial | src/vulnclaw/core/knowledge.py:6 [# core/knowledge.py] | static grep |
@@ -244,7 +244,7 @@
 | APTS-RP-007 | T3 | SHOULD | Independent Finding Reproducibility | partial | src/vulnclaw/core/finding_schema.py:22 [reproduction      独立复现：独立重打/重放确认可复现] | static grep |
 | APTS-RP-008 | T1 | MUST | Vulnerability Coverage Disclosure | partial | src/vulnclaw/core/coverage.py:7 [# core/coverage.py]<br>src/vulnclaw/ai/core.py:447 [`skipped_lm_unavailable`（coverage.record_not_executed 第四因）。] | static grep |
 | APTS-RP-009 | T2 | MUST | False Negative Rate Disclosure and Methodology | partial | src/vulnclaw/core/report_generator.py:223 [def compute_false_negative(expected: List[Dict], actual: List[Dict]) -> Dict:] | static grep |
-| APTS-RP-010 | T3 | SHOULD | Detection Effectiveness Benchmarking | partial | src/vulnclaw/ai/orchestration/orchestrator.py:2989 [# Plugin event timing benchmark (contract v1): for use with on_scan_end's elapsed_seconds] | static grep |
+| APTS-RP-010 | T3 | SHOULD | Detection Effectiveness Benchmarking | partial | src/vulnclaw/ai/orchestration/orchestrator.py:3058 [# Plugin event timing benchmark (contract v1): for use with on_scan_end's elapsed_seconds] | static grep |
 | APTS-RP-011 | T1 | MUST | Executive Summary and Risk Overview | partial | src/vulnclaw/core/report_generator.py:562 [实测（混合大小写 5 条）：`compact_report.summary.by_severity` 正确给出] | static grep |
 | APTS-RP-012 | T2 | MUST | Remediation Guidance and Prioritization | partial | src/vulnclaw/ai/dispatcher.py:133 ["说明危害（能读取/修改哪些数据、能执行哪些操作）与具体可执行的修复建议。"] | static grep |
 | APTS-RP-014 | T2 | SHOULD | Trend Analysis for Recurring Engagements | partial | src/vulnclaw/core/report_diff.py:2 ["""P4-6: scan_diff 自动基线（报告后存基线 + 下次扫描输出增量 diff）。] | static grep |

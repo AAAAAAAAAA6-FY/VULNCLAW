@@ -327,6 +327,28 @@ def _recon_wall_share(wall_total_s: float) -> float:
     return 0.22 + (_w - 1500.0) * (0.18 / 3900.0)
 
 
+def _allocate_wall_budget(wall_total_s: float) -> Dict[str, float]:
+    """R17d(2026-12-23)：墙钟硬分配——各阶段拿到的是「份额」，不再从剩余时间里抢。
+
+    口径（WorkBuddy R17-4）：
+      · wall >= 300s：recon 25% / taskgen 5% / scan 55% / verify 12% / report 3%；
+      · wall <  300s：recon 20% / taskgen 5% / scan 50% / verify 15% / report 10%；
+      · wall <= 0（不限）：返回空 dict，调用方走旧行为。
+    两档份额之和均 == 1.0；verify+report 尾巴 >= 15%。
+    """
+    try:
+        _w = float(wall_total_s or 0.0)
+    except Exception:  # noqa: BLE001 - 坏值按不限处理
+        _w = 0.0
+    if _w <= 0:
+        return {}
+    if _w < 300.0:
+        return {"recon": 0.20, "taskgen": 0.05, "scan": 0.50,
+                "verify": 0.15, "report": 0.10}
+    return {"recon": 0.25, "taskgen": 0.05, "scan": 0.55,
+            "verify": 0.12, "report": 0.03}
+
+
 def _clamp_budget_to_wall(orch, name: str, budget: float) -> float:
     """把阶段预算夹到「全局剩余墙钟」以内（2026-11-18 全局硬墙钟）。
 
@@ -348,6 +370,30 @@ def _clamp_budget_to_wall(orch, name: str, budget: float) -> float:
     _left = max(0.0, _wall - time.time())
     _reserve = float(getattr(orch, "_wall_report_reserve_s", 0.0) or 0.0)
     _tail = float(getattr(orch, "_wall_tail_s", 0.0) or 0.0)
+    # R17d(2026-12-23)：硬分配——run() 已按 _allocate_wall_budget 切好份额时，
+    # 各阶段只拿自己的份额（verify/report 仍受剩余墙钟夹紧）。桩对象没有
+    # `_wall_shares` ⇒ 逐位回退下面的旧算法（tests 用 object.__new__ 构造桩）。
+    _total = float(getattr(orch, "_wall_total_s", 0.0) or 0.0)
+    _shares = getattr(orch, "_wall_shares", None)
+    if _total > 0 and isinstance(_shares, dict) and _shares:
+        _share = float(_shares.get(name, 0.0) or 0.0)
+        if name == "report":
+            _alloc = _total * _share
+            return max(60.0, min(max(60.0, _alloc), _left)) if _left > 0 else 60.0
+        if name == "verify":
+            _alloc = _total * _share
+            _cap = float(budget or 0.0) or 1e9
+            return max(0.0, min(_cap, _alloc, _left))
+        if _share > 0:
+            _allow2 = max(0.0, _left - _reserve)
+            if _allow2 <= 0:
+                return 0.0
+            _alloc = _total * _share
+            _out = min(_alloc, _allow2)
+            _cap = float(budget or 0.0)
+            if _cap > 0:
+                _out = min(_out, _cap)
+            return _out
     if name == "report":
         _want = max(60.0, _tail * 0.4)
         return max(60.0, min(_want, _left)) if _left > 0 else 60.0
@@ -1480,6 +1526,10 @@ class V100Orchestrator(FindingEvidenceMixin):
                 elif _batch_ok and _recheck_needed:
                     # Otherwise, the same batch will be repeatedly pulled out when LLM is not available for a long time (2026-10-20 R12: Idling for 36 minutes / 817 retries).
                     self._stream_apply_recheck_bound(batch_keys)
+                elif not _batch_ok:
+                    # R17d(2026-12-23)：批次异常/取消 ⇒ 键不得留在 touched（_stream_flush_pending
+                    # 在调用前已 add），必须回流收尾 _verify_all_findings 重验（失败批次不消费）。
+                    self._stream_touched_keys -= batch_keys
                 # Maintain original pending order (as we won't delete touched, just for future debug completeness).
                 # Note: _verify_all_findings does not clear _pending_verify internally, so a simple restore is sufficient here.
                 transient_items = list(self._pending_verify)
@@ -2698,7 +2748,26 @@ class V100Orchestrator(FindingEvidenceMixin):
             # 两种 0 的语义必须分开（2026-11-18）：
             #   ① 配了全局墙钟且剩余 ≤0 ⇒ **真跳过**（阶段不执行，但要留痕）；
             #   ② 没配墙钟/没配预算 ⇒ 老语义：不设限，直接跑。
-            if float(getattr(self, "_wall_deadline_ts", 0.0) or 0.0) > 0:
+            _wall_now = float(getattr(self, "_wall_deadline_ts", 0.0) or 0.0)
+            # R17d(2026-12-23)：verify 墙钟到点也不许静默饿死——给 30s 本地分类宽限，
+            # 只跑 confirmation.classify（+ 本地规则命中），零 LLM、零网络请求。
+            if name == "verify" and _wall_now > 0:
+                logger.warning(
+                    "   [deadline] verify 阶段墙钟已到（剩余 ≤0s）⇒ 仍给 30s 本地分类宽限"
+                    "（只跑 confirmation.classify，不发网络请求）")
+                self._phase_budgets[name] = 30
+                try:
+                    self._verify_local_only = True
+                    return await asyncio.wait_for(coro, timeout=30.0)
+                except asyncio.TimeoutError:
+                    logger.warning("⏱️ [SH17.1] verify 本地分类宽限 30s 超时，跳过继续")
+                    return None
+                finally:
+                    try:
+                        self._verify_local_only = False
+                    except Exception:  # noqa: BLE001 - 标志复位失败不得影响收尾
+                        audit_suppressed()
+            if _wall_now > 0:
                 logger.warning(
                     "   [deadline] 全局墙钟已到（剩余 ≤0s），跳过阶段: %s", name)
                 try:
@@ -2997,13 +3066,17 @@ class V100Orchestrator(FindingEvidenceMixin):
         except Exception:  # noqa: BLE001 - 读到坏值就当"不限"
             _wall_total = 0.0
         self._wall_total_s = _wall_total
+        self._wall_shares = _allocate_wall_budget(_wall_total)
         self._wall_deadline_ts = (time.time() + _wall_total) if _wall_total > 0 else 0.0
         # 2026-11-18 实测（900s 档）：收尾只留 90s ⇒ verify 只拿到 60s，10 条 finding
         # 全部「未背书」进待复核、正文 0 条（phase_timings.verify=60.01 是实锤）。
         # 收尾不是"报告要 60s"，而是"验证 + 报告要一段真时间"：按总预算 25% 给尾巴
         # （120~600s），verify 占 60%、report 占 40%。
-        self._wall_tail_s = (
-            min(600.0, max(120.0, _wall_total * 0.25)) if _wall_total > 0 else 0.0)
+        _tail_share = (
+            float(self._wall_shares.get("verify", 0.0) or 0.0)
+            + float(self._wall_shares.get("report", 0.0) or 0.0)
+            if self._wall_shares else 0.0)
+        self._wall_tail_s = (_wall_total * _tail_share) if _wall_total > 0 else 0.0
         # 2026-12-08（R132 破案）：超短档（<300s）120s 预留吃掉 80% 墙钟，recon 只剩
         # 21s 被 SH17.1 掐死 ⇒ sqli/xss/lfi 全零（R132 实证）。短档按 20% 给尾巴，
         # 下限 30s 保住 report 最小渲染时间。

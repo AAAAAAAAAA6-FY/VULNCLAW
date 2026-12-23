@@ -12,8 +12,8 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**669** 个
-- 测试函数：**9150** 个
+- 测试文件：**672** 个
+- 测试函数：**9167** 个
 - 引擎总数：**105** ｜ 有测试提及（AST 口径）：**105** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**105** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 - 深度缺口（严格口径）：**0** 个引擎缺 deep 行为级测试（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）
@@ -427,6 +427,7 @@
 | test_token_budget_race.py | 9 |
 | test_vector_post_bodies.py | 9 |
 | test_waf_sentinel.py | 9 |
+| test_wall_budget_alloc.py | 9 |
 | test_watchdog_deadlock_guard.py | 9 |
 | test_z24_oob_evidence.py | 9 |
 | test_app_model.py | 8 |
@@ -660,8 +661,10 @@
 | test_session_hex_structure.py | 4 |
 | test_settings_dead_contract.py | 4 |
 | test_sp19_rce_confirm.py | 4 |
+| test_stream_verify_fallback.py | 4 |
 | test_stream_verify_window.py | 4 |
 | test_target_anti_scan_baseline.py | 4 |
+| test_verify_never_starved.py | 4 |
 | test_xss_origin_gate.py | 4 |
 | test_authz_positive_env.py | 3 |
 | test_browser_agent_browsers_path.py | 3 |

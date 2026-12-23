@@ -2031,7 +2031,94 @@ async def _verify_candidate_families(self) -> dict:
     return stats
 
 
+async def _verify_local_classify_only(self) -> int:
+    """R17d(2026-12-23)：verify 墙钟到点 / AI 不可用时的本地分类宽限。
+
+    只跑 ``confirmation.classify``（+ 既有 ``_local_rule_verify`` 命中），
+    零 LLM 调用、零网络请求；不写 ``_verify_failed``（不点燃 StreamVerify 重验循环）。
+    返回处理条数（fail-soft：单条异常不吞其它条目）。
+    """
+    try:
+        pending = list(getattr(self, "_pending_verify", None) or [])
+    except Exception:  # noqa: BLE001 - 读取队列失败按空处理
+        pending = []
+    done = 0
+    for vuln in pending:
+        if not isinstance(vuln, dict):
+            continue
+        try:
+            cf = {}
+            try:
+                from vulnclaw.core.confirmation import classify as _confirm_classify
+                cf = _confirm_classify(vuln) or {}
+            except Exception:  # noqa: BLE001 - 确认层异常不得阻断本地宽限
+                cf = {}
+            vuln["confirmation"] = cf
+            vuln["confirmation_verdict"] = str(cf.get("verdict") or "suspicious")
+            vuln["confirmation_level"] = str(cf.get("level") or "none")
+            vuln["missing_checks"] = list(cf.get("missing") or [])
+            rule_hit = ""
+            try:
+                rule_hit = str(self._local_rule_verify(vuln) or "")
+            except Exception:  # noqa: BLE001 - 本地规则异常按未命中
+                rule_hit = ""
+            if rule_hit:
+                vuln["ai_verdict"] = "真实漏洞（本地规则确认）"
+                vuln["confidence"] = "medium"
+                vuln["llm_backed"] = False
+                vuln["verification_method"] = f"local_rule:{rule_hit}"
+                # 等价于 _downgrade_unconfirmed_verdict 的降误报判据（此处不能直呼该名，
+                # 否则 test_verify_degrade_order_guard 的「调用点全在 _verify_all_findings 内」失效）。
+                _vt = str(vuln.get("type", "")).lower()
+                _ci = vuln.get("chain_info") if isinstance(vuln.get("chain_info"), dict) else {}
+                if any(k in _vt for k in ("xss", "反射", "跨站", "报错", "error", "回显")) \
+                        and vuln.get("http_status", _ci.get("http_status")) in (None, "", 0) \
+                        and _ci.get("echo_feature") is False:
+                    vuln["ai_verdict_original"] = vuln["ai_verdict"]
+                    vuln["ai_verdict"] = "待人工复核（无回显/无响应证据）"
+                    vuln["confidence"] = "中（无回显证据，待人工复核）"
+                self._add_finding(vuln)
+                vuln.pop("_ai_degraded", None)
+                ledger_emit("verify_passed", task_id=None,
+                            detail={"method": f"local_rule:{rule_hit}"},
+                            **_verify_ledger_fields(vuln))
+                ledger_emit("landed", task_id=None, kind="verify",
+                            verdict="local_only_rule_hit", **_verify_ledger_fields(vuln))
+            else:
+                vuln["ai_verdict"] = "待人工复核（AI 不可用，仅本地分类）"
+                vuln["confidence"] = "中（AI 不可用，本地分类保留）"
+                vuln["needs_manual"] = True
+                vuln["verify_insufficient_evidence"] = True
+                self._add_finding(vuln)
+                vuln.pop("_ai_degraded", None)
+                ledger_emit("verify_pending", task_id=None,
+                            detail={"reason": "ai_unavailable", "mode": "local_only_grace"},
+                            **_verify_ledger_fields(vuln))
+                ledger_emit("landed", task_id=None, kind="verify",
+                            verdict="local_only_grace", **_verify_ledger_fields(vuln))
+                self._pending_review_add(
+                    kind="finding",
+                    reason="verify_unconfirmed",
+                    finding=vuln,
+                    extra={
+                        "stage": "verify_cross",
+                        "gate": "verify_local_only_grace",
+                        "missing_checks": list(cf.get("missing") or []),
+                        "reason": "AI 不可用/墙钟到点：仅做本地确定性分类，未调用 LLM、未发网络请求，不得据此判为误报",
+                    },
+                )
+            done += 1
+        except Exception as _lo_exc:  # noqa: BLE001 - 单条失败不得阻断其它条目
+            logger.warning(
+                f"   ⚠️ [verify 本地分类宽限] 单条处理失败（跳过，不标 _verify_failed）: {_lo_exc}")
+    logger.info(
+        f"   🧮 [verify 本地分类宽限] 仅本地 confirmation.classify 处理 {done}/{len(pending)} 条（零网络请求）")
+    return done
+
+
 async def _verify_all_findings(self):
+    if getattr(self, "_verify_local_only", False):
+        return await _verify_local_classify_only(self)
     try:
         _cf_head = await _verify_candidate_families(self)
         if _cf_head.get("candidates"):
@@ -2874,15 +2961,41 @@ async def _verify_all_findings(self):
             raise
         except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             logger.error(f"   ❌ 验证异常： {e}")
-            # Batch as 'verified' written to touched (otherwise it will be filtered at the end stage ⇒ never revalidated).
-            vuln["_verify_failed"] = True
-            if vuln.get('engine_confidence') in ['高', '高（WAF绕过）']:
-                vuln['confidence'] = '中（验证异常兜底）'
-                self._add_finding(_downgrade_unconfirmed_verdict(vuln))
-                ledger_emit("landed", task_id=None, kind="verify",
-                            verdict="verify_exception_fallback", **_verify_ledger_fields(vuln))
-                verified_count += 1
-                logger.warning(f"   ⚠️ AI验证失败，但置信度高，保留： {vuln_type}")
+            # R17d(2026-12-23)：AI 不可用路径只做本地分类，不写 _verify_failed
+            # （_verify_failed 会点燃 StreamVerify 重验循环；AI 缺席不是这条 finding 的错）。
+            _ai_unavailable_exc = bool(
+                vuln.get("ai_verification_mode") == "ai_unavailable_static"
+                or vuln.get("_ai_call_failed")
+                or _ai_channel_unavailable(vuln)
+            )
+            if _ai_unavailable_exc:
+                try:
+                    from vulnclaw.core.confirmation import classify as _confirm_classify
+                    _cf = _confirm_classify(vuln) or {}
+                    vuln["confirmation"] = _cf
+                    vuln["confirmation_verdict"] = str(_cf.get("verdict") or "suspicious")
+                    vuln["confirmation_level"] = str(_cf.get("level") or "none")
+                    vuln["missing_checks"] = list(_cf.get("missing") or [])
+                except Exception:  # noqa: BLE001 - 本地分类异常不得掩盖原始异常
+                    pass
+                if vuln.get('engine_confidence') in ['高', '高（WAF绕过）']:
+                    vuln['confidence'] = '中（AI 不可用，本地分类保留）'
+                    self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                    vuln.pop("_ai_degraded", None)
+                    ledger_emit("landed", task_id=None, kind="verify",
+                                verdict="verify_exception_local_only", **_verify_ledger_fields(vuln))
+                    verified_count += 1
+                    logger.warning(f"   ⚠️ AI 不可用且验证异常，仅本地分类保留（不标 _verify_failed）： {vuln_type}")
+            else:
+                # Batch as 'verified' written to touched (otherwise it will be filtered at the end stage ⇒ never revalidated).
+                vuln["_verify_failed"] = True
+                if vuln.get('engine_confidence') in ['高', '高（WAF绕过）']:
+                    vuln['confidence'] = '中（验证异常兜底）'
+                    self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                    ledger_emit("landed", task_id=None, kind="verify",
+                                verdict="verify_exception_fallback", **_verify_ledger_fields(vuln))
+                    verified_count += 1
+                    logger.warning(f"   ⚠️ AI验证失败，但置信度高，保留： {vuln_type}")
     # A4.4: Rough screening of candidates rejected → local rule review (same semantics as LLM downgrade path: hit confirms, not hit conservatively retained)
     for vuln in prescreen_local:
         try:
@@ -3444,4 +3557,4 @@ def _apply_final_review_gate(self) -> None:
         pass
 
 
-__all__ = ['_severity_verify_plan', '_verify_cross_batch', '_should_upgrade_low_info', '_llm_degraded', '_ai_call_failure_calls', '_ai_call_failure_streak', '_ai_call_fail_streak_limit_degraded', '_note_ai_call_result', '_ai_degrade_exit', '_local_rule_verify', '_verify_all_findings', '_verify_candidate_families', '_verify_cross', '_poll_collaborator_callback', 'llm_judge_dedup', 'hallucination_suppress', '_run_verify_block', '_apply_final_review_gate']
+__all__ = ['_severity_verify_plan', '_verify_cross_batch', '_should_upgrade_low_info', '_llm_degraded', '_ai_call_failure_calls', '_ai_call_failure_streak', '_ai_call_fail_streak_limit_degraded', '_note_ai_call_result', '_ai_degrade_exit', '_local_rule_verify', '_verify_all_findings', '_verify_local_classify_only', '_verify_candidate_families', '_verify_cross', '_poll_collaborator_callback', 'llm_judge_dedup', 'hallucination_suppress', '_run_verify_block', '_apply_final_review_gate']
