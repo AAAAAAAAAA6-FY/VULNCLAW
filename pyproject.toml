@@ -53,7 +53,7 @@ dependencies = [
     # 虽由 aiohttp 传递依赖带入，但「直接 import 就必须直接声明」——
     # 否则将来 aiohttp 换掉 yarl（或改用内置 URL 类型）时，import 该模块即崩。
     # 同型事故：PyJWT 未声明 ⇒ 弱密钥爆破能力静默关闭。
-    "yarl>=1.17.0",
+    "yarl>=1.25.1",
     # 2026-11-24：jinja2 是**可选 import**（deepsec/poc_generator.py:145 try/except 降级有可见告警）——
     # 但「可选依赖不入声明段」与 yarl 注释所记 PyJWT 事故同型（采纳审计分册二发现）。
     # 声明进主依赖（repo 先例：portalocker/cryptography 同为静默降级可选项但已声明）；
