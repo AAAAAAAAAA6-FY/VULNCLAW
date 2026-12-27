@@ -109,7 +109,7 @@ full = [
     "tree_sitter_languages>=1.10.0",
     "fakeredis>=2.20.0",
     "uvicorn>=0.27.0",
-    "PyJWT>=2.8.0",
+    "PyJWT>=2.15.1",
     # 2026-11-25 新增 sslyze（Top5 接线一，docs/reports/ADOPTION_WIRING_LIBS.md）：
     #   TLS 弱套件「精确枚举」后端（nassl 5.4.0 同装）。未装时引擎回落关键词
     #   分类路径（检测面不减但精度静默降级）——与 PyJWT 同型：不装=精度静默损失。
