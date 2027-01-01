@@ -1934,7 +1934,7 @@ async def _run_tool_impl(
     if name in ("__ctf_fixture__", "__ctf_scanner__"):
         return await _run_passthrough(name, args or [], timeout or 60,
                                       cwd=kwargs.get("cwd"),
-                                      env=kwargs.get("env"),
+                                      env=env,
                                       capture=bool(kwargs.get("capture", True)),
                                       stdout_path=kwargs.get("stdout_path"))
 
