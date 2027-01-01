@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -256,10 +257,100 @@ def _dsh_entry() -> str:
     candidates.extend(glob.glob(os.path.join(
         os.path.expanduser("~"), ".npm-global", "lib", "node_modules",
         "@deepseek-ai", "dsh", "lib", "bin.js")))
+    home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    candidates.extend(glob.glob(os.path.join(
+        home, ".dsh*", "resources", "app", "dsh", "node_modules",
+        "@deepseek-ai", "dsh", "lib", "bin.js")))
     for path in candidates:
         if path and os.path.exists(path):
             return path
     return ""
+
+
+def _dsh_home() -> str:
+    """Pick the DSH home that actually carries credentials.
+
+    Priority: explicit DSH_HOME env -> <home>/.dsh (must contain the headless
+    profile) -> the workspace toolhome fallback. Redirecting dsh at the bare
+    toolhome copy (no .credentials.yaml) makes every headless call fail AUTH.
+    """
+    explicit = os.environ.get("DSH_HOME", "").strip()
+    if explicit:
+        return explicit
+    home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    managed = os.path.join(home, ".dsh")
+    if os.path.exists(os.path.join(managed, "profiles", "headless", "package.json")):
+        return managed
+    return os.path.join(_root(), "_runtime_cache", "toolhome", "dsh")
+
+
+def _dsh_patch(env_extra: Optional[Dict[str, str]] = None) -> List[str]:
+    """--patch overlay paths for dsh headless.
+
+    DSH_PATCH (os.pathsep or ';' separated) wins. Otherwise, when the picked
+    home carries .credentials.yaml and no explicit/relay key is set, generate
+    an overlay re-enabling the credential plugins so headless can read
+    ~/.dsh/.credentials.yaml. The overlay contains NO secrets. If a key is
+    supplied another way, headless does not need the managed credentials.
+    """
+    raw = os.environ.get("DSH_PATCH", "").strip()
+    if raw:
+        out: List[str] = []
+        for token in raw.replace(";", os.pathsep).split(os.pathsep):
+            token = token.strip()
+            if token and token not in out:
+                out.append(token)
+        return out
+    explicit_key = any(str(k).strip().upper() == "DEEPSEEK_API_KEY"
+                       for k in (env_extra or {}).keys())
+    relay_key = str(settings.deep_dive_relay_key or "").strip()
+    if explicit_key or relay_key:
+        return []
+    home = _dsh_home()
+    if not os.path.exists(os.path.join(home, ".credentials.yaml")):
+        return []
+    overlay = os.path.join(_root(), "_runtime_cache", "toolhome", "dsh",
+                           "headless-credentials.patch.yml")
+    content = (
+        "- id: credentials\n"
+        "  disabled: false\n"
+        "- id: authorization\n"
+        "  disabled: false\n"
+        "- id: deepseek-account\n"
+        "  disabled: false\n"
+    )
+    try:
+        os.makedirs(os.path.dirname(overlay), exist_ok=True)
+        with open(overlay, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:  # noqa: BLE001 - overlay 生成失败由 headless 自报缺凭据
+        return []
+    return [overlay]
+
+
+def _is_under(path: str, root: str) -> bool:
+    """True when *path* is *root* itself or lives beneath it (normalized)."""
+    path_n = os.path.normcase(os.path.abspath(path))
+    root_n = os.path.normcase(os.path.abspath(root))
+    return path_n == root_n or path_n.startswith(root_n + os.sep)
+
+
+def _dsh_tmp() -> str:
+    """A temp dir OUTSIDE the workspace, for the dsh backend only.
+
+    The DSH Windows ACL sandbox rejects a temp root inside the workspace
+    (measured 2027-01-01), so dsh must never inherit the toolhome/tmp used by
+    the other coders. First non-empty candidate that is not under _root()
+    wins; if every candidate is inside the workspace, fall back to the user's
+    LOCALAPPDATA Temp.
+    """
+    root = _root()
+    for candidate in (os.environ.get("TEMP"), os.environ.get("TMP"),
+                      tempfile.gettempdir()):
+        if candidate and not _is_under(candidate, root):
+            return candidate
+    return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                        "Temp")
 
 
 CODER_PRESETS: Dict[str, Dict[str, Any]] = {
@@ -267,8 +358,9 @@ CODER_PRESETS: Dict[str, Dict[str, Any]] = {
                     "model_flag": "--model"},
     "codex": {"binary": "codex", "args": ["exec", "--json"], "model_flag": "-m"},
     # dsh: prefer the package entry via node (no symlink bootstrap => no EPERM).
-    # Falls back to the npm shim only when the entry cannot be located.
-    "dsh": {"binary": "node", "args": ["--profile", "headless", "{prompt}"],
+    # "-" reads the task from stdin; CLIBackend.execute() only replaces
+    # {task}/{payload}, never {prompt}, so the literal would leak into argv.
+    "dsh": {"binary": "node", "args": ["--profile", "headless", "-"],
             "model_flag": ""},
 }
 
@@ -276,7 +368,17 @@ CODER_PRESETS: Dict[str, Dict[str, Any]] = {
 def _which(binary: str) -> str:
     try:
         import shutil
-        return shutil.which(binary) or ""
+        found = shutil.which(binary)
+        if found:
+            return found
+        if binary == "node":
+            for base in (os.environ.get("ProgramFiles", ""),
+                         os.environ.get("ProgramFiles(x86)", "")):
+                if base:
+                    candidate = os.path.join(base, "nodejs", "node.exe")
+                    if os.path.exists(candidate):
+                        return candidate
+        return ""
     except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         return ""
 
@@ -288,7 +390,7 @@ class CoderBackend(DeepDiveBackend):
     tier = 2
 
     def __init__(self, framework: str, model: str = "", binary: str = "",
-                 args: Optional[List[str]] = None, timeout: int = 300,
+                 args: Optional[List[str]] = None, timeout: Optional[int] = None,
                  env: Optional[Dict[str, Any]] = None):
         # Per-coder credentials: a proxy endpoint or an API key belongs to THIS
         # window, not to the whole platform process.
@@ -307,10 +409,27 @@ class CoderBackend(DeepDiveBackend):
                 self.args = [entry] + self.args
             else:
                 self.binary = "dsh"
-                self.args = ["--profile", "headless", "{prompt}"]
+                self.args = ["--profile", "headless", "-"]
+        if self.framework == "dsh" and not explicit_args:
+            patches: List[str] = []
+            for patch_path in _dsh_patch(self.env_extra):
+                patches.extend(["--patch", patch_path])
+            # put overlays after "--profile headless" but before the "-" stdin marker
+            if patches and self.args and self.args[-1] == "-":
+                self.args = self.args[:-1] + patches + ["-"]
+            else:
+                self.args = self.args + patches
         self.model_flag = str(preset.get("model_flag") or "--model")
-        self.timeout = int(timeout or 300)
+        self.timeout = int(timeout or os.environ.get("DEEP_DIVE_CODER_TIMEOUT_S") or 300)
         self.id = "coder:%s%s" % (self.framework, (":" + self.model) if self.model else "")
+
+    @staticmethod
+    def _quote(token: str) -> str:
+        token = str(token)
+        if token and any(c.isspace() for c in token) and not (
+                token.startswith('"') and token.endswith('"')):
+            return '"' + token + '"'
+        return token
 
     def available(self):
         path = _which(self.binary)
@@ -323,6 +442,7 @@ class CoderBackend(DeepDiveBackend):
 
     def command_line(self) -> str:
         parts = [getattr(self, "_resolved", "") or self.binary] + [str(a) for a in self.args]
+        parts = [self._quote(p) for p in parts]
         if self.model:
             parts.extend([self.model_flag, self.model])
         return " ".join(parts)
@@ -337,14 +457,20 @@ class CoderBackend(DeepDiveBackend):
         base = os.path.join(_root(), "_runtime_cache", "toolhome")
         env = {"TMPDIR": os.path.join(base, "tmp"), "TEMP": os.path.join(base, "tmp"),
                "TMP": os.path.join(base, "tmp")}
+        if self.framework == "dsh":
+            # The DSH Windows ACL sandbox rejects a temp root inside the
+            # workspace; point TEMP/TMP/TMPDIR at the system temp instead.
+            env["TMPDIR"] = env["TEMP"] = env["TMP"] = _dsh_tmp()
         mapping = {
             "claude-code": ("CLAUDE_CONFIG_DIR", "claude"),
             "codex": ("CODEX_HOME", "codex"),
             "dsh": ("DSH_HOME", "dsh"),
         }
         key_dir = mapping.get(self.framework)
-        if key_dir:
+        if key_dir and self.framework != "dsh":
             env[key_dir[0]] = os.path.join(base, key_dir[1])
+        if self.framework == "dsh":
+            env["DSH_HOME"] = _dsh_home()
         for path in list(env.values()):
             try:
                 os.makedirs(path, exist_ok=True)
@@ -367,6 +493,13 @@ class CoderBackend(DeepDiveBackend):
             elif self.framework == "dsh":
                 env.setdefault("DEEPSEEK_API_KEY", key)
                 env.setdefault("DEEPSEEK_BASE_URL", base)
+        # Mask an inherited stale DEEPSEEK_API_KEY: DSH prefers the env var over
+        # its managed credentials, so an expired inherited key forces 401s even
+        # when ~/.dsh/.credentials.yaml holds a valid grant. An empty string is
+        # treated as unset by DSH. Only for dsh, only when neither an explicit
+        # env_extra key nor a relay key is configured.
+        if self.framework == "dsh" and not str(env.get("DEEPSEEK_API_KEY") or "").strip():
+            env["DEEPSEEK_API_KEY"] = ""
         return env
 
     async def run(self, target: str, context: Dict[str, Any],
@@ -387,6 +520,14 @@ class CoderBackend(DeepDiveBackend):
         backend = _create_backend(agent)
         payload = dict(context or {}, target=target, max_iterations=max_turns,
                        brief=(context or {}).get("brief"))
+        payload.setdefault("instructions",
+            "You are the deep-dive coder of VULNCLAW. The brief contains one "
+            "engine-verified hard-evidence clue. Verify it only inside the "
+            "allowed scope; do NOT fabricate evidence. End your answer with a "
+            "single JSON object: {\"verdict\": \"confirmed|refuted|"
+            "inconclusive\", \"vulnerabilities\": [{\"type\", \"url\", "
+            "\"parameter\", \"severity\", \"evidence\", \"reproduce_cmd\"}], "
+            "\"next_steps\": [], \"scanner_defects\": []}")
         report = await backend.deep(target, payload, max_turns)
         # A CLI that answers with is_error=true did not dive: surface it as failure so
         # the router can try the next coder instead of accepting an error blob.

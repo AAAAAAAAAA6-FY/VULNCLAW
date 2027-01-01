@@ -42,7 +42,7 @@ RESULT_MD = PROJECT_ROOT / "docs" / "reports" / "CTF_BENCHMARK_RESULT.md"
 RUN_DIR = PROJECT_ROOT / "_runtime_cache" / "ctf_bench"
 REPORTS_DIR = PROJECT_ROOT / "_runtime_cache" / "reports"
 SCANNER = PROJECT_ROOT / "scan.py"
-PY = PROJECT_ROOT / "venv" / "Scripts" / "python.exe"
+PY = Path(os.environ.get("CTF_BENCH_PY") or (PROJECT_ROOT / "venv" / "Scripts" / "python.exe"))
 
 # ---------- 在线题硬约束（写死，不靠自觉） ----------
 ONLINE_RATE_LIMIT_S = 1.1          # 每次在线请求间隔 >=1.1s（即 <=1 req/s）
@@ -467,6 +467,17 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
         "AI_MODELS": "",
         "ALLOWED_SCOPE": _target_host(ch),
     }
+    # 只透传 OS 必需键与 opt-in 深挖开关，不覆盖 AI_MODE/AI_MODELS/ALLOWED_SCOPE。
+    for _k in ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "TEMP", "TMP",
+               "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA",
+               "LOCALAPPDATA", "HOME", "PYTHONPATH", "THIRDPARTY_DIR",
+                "DSH_ENTRY", "DSH_HOME", "DSH_PERMISSION_MODE", "DSH_PATCH"):
+        _v = os.environ.get(_k, "")
+        if _v:
+            child_env.setdefault(_k, _v)
+    for _k, _v in os.environ.items():
+        if _k.startswith("DEEP_DIVE_"):
+            child_env.setdefault(_k, _v)
 
     # 2026-10-18 烟测实测：capture=True 分支在 Windows 上会挂死 —— scan.py 子进程
     # 退出后 communicate() 仍等不到 EOF（asyncio proactor 管道 + 子进程孙代继承写端的
