@@ -42,6 +42,10 @@ REPORT_DIR = Path(PROJECT_CACHE_DIR) / "reports"
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
+# HCS-3: trailing-edge partial snapshot interval (seconds).
+_PARTIAL_SNAPSHOT_MIN_INTERVAL_S = 20.0
+
+
 def _partial_state():
     """进程级 partial 快照状态（SIGTERM / atexit 回调无参，须惰性持有）。
     用函数属性而非 module-level 可变全局：遵守
@@ -65,13 +69,41 @@ def _partial_findings_for_stub():
         return []
 
 
+def _schedule_partial_flush(st, delay_s):
+    """Schedule one deferred partial-snapshot write after a throttled finding burst."""
+    try:
+        if st.get("_flush_scheduled"):
+            return
+        st["_flush_scheduled"] = True
+    except Exception:  # noqa: BLE001
+        return
+
+    def _flush():
+        try:
+            st["_flush_scheduled"] = False
+            write_partial_snapshot("finding_landed_tail", force=True)
+        except Exception:  # noqa: BLE001 - deferred flush must never raise in a timer thread
+            pass
+
+    try:
+        _t = threading.Timer(max(0.2, float(delay_s or 0.2)), _flush)
+        _t.daemon = True
+        _t.start()
+    except Exception:  # noqa: BLE001
+        try:
+            st["_flush_scheduled"] = False
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def write_partial_snapshot(reason="interrupt", force=False):
     """把当前 v100 已落地 finding 落一份 partial 报告；完整报告已落盘则不再写。"""
     st = _partial_state()
     if st["full_landed"]:
         return False
     now = time.time()
-    if not force and (now - float(st["last_ts"])) < 20.0:
+    if not force and (now - float(st["last_ts"])) < _PARTIAL_SNAPSHOT_MIN_INTERVAL_S:
+        _schedule_partial_flush(st, _PARTIAL_SNAPSHOT_MIN_INTERVAL_S - (now - float(st["last_ts"])))
         return False
     findings = _partial_findings_for_stub()
     if not findings and not force:
@@ -97,6 +129,27 @@ def write_partial_snapshot(reason="interrupt", force=False):
             "severity_stats": {},
             "elapsed_seconds": 0,
         }
+        try:
+            from types import SimpleNamespace as _HCS3NS
+            from vulnclaw.ai.orchestration.phases.phases_report import (
+                _finalize_report_sections as _hcs3_finalize,
+            )
+            _hcs3_funnel = None
+            try:
+                from vulnclaw.ai.orchestration.orchestrator import (
+                    snapshot_funnel_ledger as _hcs3_ledger,
+                )
+                _hcs3_funnel = _hcs3_ledger()
+            except Exception:  # noqa: BLE001
+                _hcs3_funnel = None
+            _hcs3_orch = _HCS3NS(
+                _funnel=_hcs3_funnel if isinstance(_hcs3_funnel, dict) else {},
+                _starved_engine_skips=0,
+            )
+            payload["pending_review"] = []
+            _hcs3_finalize(_hcs3_orch, payload)
+        except Exception:  # noqa: BLE001 - sections attach must never break partial write
+            pass
         _partial_report_path(st["target"]).write_text(
             json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
         # 2026-12-07（Round86）：partial 落盘顺带 append 命中漏斗账本行——

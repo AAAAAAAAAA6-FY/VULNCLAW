@@ -1114,19 +1114,35 @@ def _finalize_report_sections(orch, report: Dict) -> Dict:
                        if _starved else [])
         _atl = report.get("ai_token_ledger")
         _ai_calls = int((_atl or {}).get("calls") or 0) if isinstance(_atl, dict) else 0
+        # HCS-3: converge the confirmed section into a deterministic actionable list
+        try:
+            from vulnclaw.core.dedupe import (
+                ACTIONABLE_RULE as _ACTIONABLE_RULE,
+                converge_confirmed_actionable as _converge_confirmed,
+            )
+            _actionable, _actionable_clusters = _converge_confirmed(confirmed)
+        except Exception:  # noqa: BLE001 - convergence must never break the report
+            _actionable, _actionable_clusters = list(confirmed), []
+            _ACTIONABLE_RULE = {}
         report["sections"] = {
-            "confirmed": confirmed,
+            "confirmed": _actionable,
             "pending_review": pending_entries,
             "advisories": advisories,
             "uncovered": uncovered_rows,
         }
-        report["confirmed_vulnerabilities"] = confirmed
+        report["confirmed_vulnerabilities"] = _actionable
+        report["confirmed_raw_count"] = len(confirmed)
+        report["actionable_confirmed_count"] = len(_actionable)
+        report["actionable_folded_count"] = max(0, len(confirmed) - len(_actionable))
+        report["actionable_clusters"] = _actionable_clusters
+        report["actionable_rule"] = dict(_ACTIONABLE_RULE)
         report["funnel"] = {
             "tasks_generated": int(report.get("total_tasks") or 0),
             "tasks_executed": int(report.get("processed_tasks") or 0),
             "engine_hits": int(_f.get("engine_hits") or 0),
             "queued_verify": int(_f.get("queued_for_verify") or 0),
             "confirmed": len(confirmed),
+            "confirmed_actionable": len(_actionable),
             "pending": len(pending_entries),
             "dropped_top": dropped_top,
             "skipped_top": skipped_top,

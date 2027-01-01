@@ -2359,13 +2359,69 @@ def _render_funnel_line(report_data: Dict) -> str:
     drop_txt = ", ".join(
         "%s=%s" % (_he.escape(str(d.get("reason") or "")), _he.escape(str(d.get("count"))))
         for d in drops[:5]) or "无"
+    _conf_n = _n("confirmed")
+    _act_n = _n("confirmed_actionable")
+    _conf_txt = ("已确认 %d（可行动 %d）" % (_conf_n, _act_n)
+                 if _act_n and _act_n != _conf_n else "已确认 %d" % _conf_n)
     return (
         '<div id="funnel-line" style="background:#f8f9fa;border:1px solid #e9ecef;'
         'border-radius:6px;padding:10px 14px;margin:16px 0;font-size:13px;color:#333;">'
         '<b>🧾 命中漏斗：</b>任务生成 %d ｜ 执行 %d ｜ 引擎命中 %d ｜ 进验证 %d ｜ '
-        '已确认 %d ｜ 待复核 %d ｜ 丢弃Top: %s</div>'
+        '%s ｜ 待复核 %d ｜ 丢弃Top: %s</div>'
         % (_n("tasks_generated"), _n("tasks_executed"), _n("engine_hits"),
-           _n("queued_verify"), _n("confirmed"), _n("pending"), drop_txt)
+           _n("queued_verify"), _conf_txt, _n("pending"), drop_txt)
+    )
+
+
+def _render_confirmed_actionable_section(report_data: Dict) -> str:
+    """HCS-3: render the converged confirmed actionable list (ranked, clustered)."""
+    import html as _he
+
+    rd = report_data or {}
+    rows = [r for r in (((rd.get("sections") or {}).get("confirmed")) or [])
+            if isinstance(r, dict)]
+    if not rows:
+        return ""
+    raw_n = rd.get("confirmed_raw_count")
+    try:
+        raw_n = int(raw_n) if raw_n is not None else len(rows)
+    except Exception:  # noqa: BLE001
+        raw_n = len(rows)
+    rule = rd.get("actionable_rule") if isinstance(rd.get("actionable_rule"), dict) else {}
+    note = (
+        "排序：严重性 → 确认级别 → 硬证据 → 置信度（同分按 type/url/parameter）；"
+        "同 host+类型族+参数 ≥ %s 条折叠为 1 条，cluster_members 保留全部明细。"
+        % _he.escape(str(rule.get("min_cluster", 3)))
+    )
+    trs = []
+    for it in rows[:100]:
+        rank = _he.escape(str(it.get("action_rank", "")))
+        sev = _he.escape(str(it.get("severity") or ""))
+        typ = _he.escape(str(it.get("type") or ""))
+        url = _he.escape(str(it.get("url") or ""))
+        param = _he.escape(str(it.get("parameter") or ""))
+        bundle = it.get("evidence_bundle") if isinstance(it.get("evidence_bundle"), dict) else {}
+        sha = _he.escape(str(bundle.get("sha256") or "")[:12] or "-")
+        cnt = int(it.get("cluster_count") or 1)
+        if it.get("cluster_folded") and isinstance(it.get("cluster_members"), list):
+            mem = "".join(
+                "<li><code>%s</code></li>" % _he.escape(str(m.get("url") or ""))
+                for m in it["cluster_members"][:50] if isinstance(m, dict))
+            cluster_cell = "<details><summary>%d 条</summary><ul>%s</ul></details>" % (cnt, mem)
+        else:
+            cluster_cell = str(cnt)
+        trs.append(
+            "<tr><td>%s</td><td>%s</td><td>%s</td><td><a href=\"%s\" target=\"_blank\">%s</a>%s</td>"
+            "<td><code>%s</code></td><td>%s</td></tr>"
+            % (rank, sev, typ, url, url, (" / " + param) if param else "", sha, cluster_cell))
+    return (
+        '<h2 id="actionable-confirmed">🎯 可行动清单（已确认 %d 条 · 原始确认 %d 条）</h2>'
+        '<p style="color:#666;font-size:13px;">%s</p>'
+        '<table border="1" cellpadding="6" cellspacing="0" '
+        'style="border-collapse:collapse;font-size:13px">'
+        '<tr><th>#</th><th>严重性</th><th>类型</th><th>URL / 参数</th>'
+        '<th>证据包 sha256</th><th>聚合数</th></tr>%s</table>'
+        % (len(rows), raw_n, note, "".join(trs))
     )
 
 
@@ -2411,6 +2467,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     pending_review = len([v for v in vulns if _is_pending_review(v)])
     confirmed_count = len(enhanced_report.get("confirmed_vulnerabilities") or [])
     funnel_html = _render_funnel_line(enhanced_report)
+    actionable_html = _render_confirmed_actionable_section(enhanced_report)
     uncovered_html = _render_uncovered_section(enhanced_report)
     # 2026-11-22: manual_review=True 独立计数（引擎降权信号，与待人工复核并排展示）
     manual_review_count = len([v for v in vulns if v.get("manual_review")])
@@ -2733,6 +2790,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         {judge_provenance_html}
         {queue_admission_html}
         {funnel_html}
+        {actionable_html}
         {chains_html}
 
         {lifecycle_block}

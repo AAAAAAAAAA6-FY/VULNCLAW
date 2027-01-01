@@ -547,7 +547,136 @@ def _fold_path_variants(
     return out, folded_groups
 
 
+# ---------------------------------------------------------------
+# HCS-3: confirmed actionable-list convergence (report layer)
+# ---------------------------------------------------------------
+_CONFIRMED_CLUSTER_MIN = 3
+_CONFIRM_LEVEL_RANK = {"hard": 3, "differential": 2, "diff": 2, "weak": 1, "none": 0}
+_CONFIRMED_HARD_FLAGS = (
+    "exploited", "verified", "reproduced", "differential_confirmed",
+    "oob_confirmed", "oob_success", "cross_confirmed",
+)
+ACTIONABLE_RULE = {
+    "rule": "confirmed_actionable_v1",
+    "sort": [
+        "severity_desc", "confirmation_level_desc", "hard_proof_desc",
+        "confidence_desc", "type_asc", "url_asc", "parameter_asc",
+    ],
+    "cluster_key": "host|type_family|parameter",
+    "min_cluster": _CONFIRMED_CLUSTER_MIN,
+    "fields": [
+        "action_rank", "cluster_key", "cluster_count",
+        "cluster_folded", "cluster_members",
+    ],
+}
+
+
+def _confirmed_type_family(vtype: Any) -> str:
+    t = _norm_text(vtype)
+    if t.startswith(_DIR_TYPE_PREFIX.strip()):
+        return _DIR_TYPE_PREFIX.strip().rstrip(":")
+    return t
+
+
+def _confirmed_sort_key(f: Dict[str, Any]) -> Tuple:
+    sev = _SEVERITY_RANK.get(_norm_text(f.get("severity")), 0)
+    cf = f.get("confirmation") if isinstance(f.get("confirmation"), dict) else {}
+    level = _CONFIRM_LEVEL_RANK.get(str(cf.get("level") or "").strip().lower(), 0)
+    hard = 1 if any(f.get(k) for k in _CONFIRMED_HARD_FLAGS) else 0
+    conf = _conf_of(f)
+    return (-sev, -level, -hard, -conf,
+            str(f.get("type") or "").lower(),
+            str(f.get("url") or "").lower(),
+            _norm_param(f.get("parameter")))
+
+
+def _confirmed_cluster_key(f: Dict[str, Any]) -> str:
+    try:
+        host = urlparse(str(f.get("url") or "")).netloc.lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    return "|".join((host, _confirmed_type_family(f.get("type")),
+                     _norm_param(f.get("parameter"))))
+
+
+def _confirmed_member(f: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "url": str(f.get("url") or ""),
+        "type": str(f.get("type") or ""),
+        "parameter": str(f.get("parameter") or ""),
+        "severity": str(f.get("severity") or ""),
+        "verdict": str(f.get("verdict") or ""),
+        "confidence": str(f.get("confidence") or ""),
+    }
+
+
+def converge_confirmed_actionable(
+    findings: List[Dict[str, Any]], min_cluster: int = _CONFIRMED_CLUSTER_MIN,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """HCS-3: deterministic actionable list for the confirmed report section.
+
+    Pure function; input dicts are never mutated (each output item is a shallow
+    copy). Rules (mirrored in ACTIONABLE_RULE):
+      1. sort: severity desc -> confirmation level desc -> hard proof desc ->
+         confidence desc -> type/url/parameter asc;
+      2. cluster: same host + type family + parameter with >= min_cluster
+         members folds into its strongest representative; the representative
+         carries cluster_key / cluster_count / cluster_folded / cluster_members
+         (every member kept, no information loss);
+      3. every output item carries a 1-based action_rank.
+    Returns (actionable, clusters); clusters lists folded clusters ordered by
+    the representative action_rank.
+    """
+    items = [f for f in (findings or []) if isinstance(f, dict)]
+    if not items:
+        return [], []
+    try:
+        threshold = max(2, int(min_cluster))
+    except Exception:  # noqa: BLE001
+        threshold = _CONFIRMED_CLUSTER_MIN
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for f in items:
+        buckets.setdefault(_confirmed_cluster_key(f), []).append(f)
+    actionable: List[Dict[str, Any]] = []
+    clusters_by_key: Dict[str, Dict[str, Any]] = {}
+    for key, members in buckets.items():
+        if len(members) < threshold:
+            for m in members:
+                item = dict(m)
+                item["cluster_key"] = key
+                item["cluster_count"] = 1
+                item["cluster_folded"] = False
+                actionable.append(item)
+            continue
+        ordered = sorted(members, key=_confirmed_sort_key)
+        rep = ordered[0]
+        item = dict(rep)
+        item["cluster_key"] = key
+        item["cluster_count"] = len(members)
+        item["cluster_folded"] = True
+        if item["cluster_folded"]:
+            compact = sorted(
+                (_confirmed_member(m) for m in members),
+                key=lambda m: (m["url"], m["type"], m["parameter"]),
+            )
+            item["cluster_members"] = compact
+            clusters_by_key[key] = {
+                "cluster_key": key,
+                "count": len(members),
+                "representative": _confirmed_member(rep),
+                "members": compact,
+            }
+        actionable.append(item)
+    actionable.sort(key=_confirmed_sort_key)
+    for idx, item in enumerate(actionable, 1):
+        item["action_rank"] = idx
+    clusters = [clusters_by_key[it["cluster_key"]]
+                for it in actionable if it.get("cluster_folded")]
+    return actionable, clusters
+
+
 __all__ = ["findings_fingerprint", "deterministic_dedupe", "merge_llm_verdict",
            "_fold_threshold", "_fold_path_variants",
            "_signature_fold_threshold", "_fold_signature_groups",
-           "_dir_fold_threshold", "_fold_dir_discovery"]
+           "_dir_fold_threshold", "_fold_dir_discovery",
+           "converge_confirmed_actionable", "ACTIONABLE_RULE"]
